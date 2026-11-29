@@ -15,6 +15,10 @@ describe("website & portal pages", () => {
     expect(html).toContain("Tamma AI");
     expect(html).toContain('href="https://saas.example"');
     expect(html).toContain("separate product");
+    expect(html).toContain('/media/tamma-desktop-ad.mp4');
+    expect(html).toContain('/media/tamma-desktop-poster.png');
+    expect(html).toContain('/media/desktop-workspace-dark.png');
+    expect(html).toContain('scripts/install.sh');
   });
 
   it("redirects /download?platform=... to canonical GitHub release assets", async () => {
@@ -121,6 +125,7 @@ describe("website & portal pages", () => {
     const h = await createHarness();
     const res = await h.request("/");
     expect(res.headers.get("content-security-policy")).toContain("script-src 'self'");
+    expect(res.headers.get("content-security-policy")).toContain("media-src 'self'");
     expect(res.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
     expect(res.headers.get("x-content-type-options")).toBe("nosniff");
     const api = await h.request("/api/v1/nope");
