@@ -53,6 +53,63 @@ export function HomePage(props: PageProps & { downloadBase: string }) {
         </div>
       </section>
 
+      <section class="media-section" aria-labelledby="demo-heading">
+        <div class="section-head">
+          <h2 id="demo-heading">{tr("home.demo.title")}</h2>
+          <p class="muted-text">{tr("home.demo.lead")}</p>
+        </div>
+        <div class="media-frame">
+          <video
+            class="demo-video"
+            controls
+            playsinline
+            preload="metadata"
+            poster="/media/tamma-desktop-poster.png"
+            width="1280"
+            height="800"
+          >
+            <source src="/media/tamma-desktop-ad.mp4" type="video/mp4" />
+          </video>
+        </div>
+      </section>
+
+      <section aria-labelledby="gallery-heading">
+        <h2 id="gallery-heading">{tr("home.gallery.title")}</h2>
+        <div class="grid two gallery">
+          {(
+            [
+              ["/media/desktop-workspace-dark.png", "home.shot.workspaceDark.title", "home.shot.workspaceDark.desc"],
+              ["/media/desktop-limits-failover.png", "home.shot.limits.title", "home.shot.limits.desc"],
+              ["/media/desktop-usage-analytics.png", "home.shot.usage.title", "home.shot.usage.desc"],
+              ["/media/desktop-tamma-ai.png", "home.shot.tammaAi.title", "home.shot.tammaAi.desc"],
+              ["/media/desktop-tasks-board.png", "home.shot.tasks.title", "home.shot.tasks.desc"],
+              ["/media/desktop-workspace-light.png", "home.shot.workspaceLight.title", "home.shot.workspaceLight.desc"],
+            ] as const
+          ).map(([src, titleKey, descKey]) => (
+            <figure class="card shot">
+              <a class="shot-link" href={src} target="_blank" rel="noopener noreferrer">
+                <img src={src} alt={tr(titleKey)} loading="lazy" width="1280" height="800" />
+              </a>
+              <figcaption>
+                <h3>{tr(titleKey)}</h3>
+                <p class="muted-text">{tr(descKey)}</p>
+              </figcaption>
+            </figure>
+          ))}
+        </div>
+      </section>
+
+      <section class="card install-card" aria-labelledby="install-heading">
+        <h2 id="install-heading">{tr("home.install.title")}</h2>
+        <p class="muted-text">{tr("home.install.lead")}</p>
+        <pre class="install-cmd" dir="ltr"><code>curl -fsSL https://raw.githubusercontent.com/Tam-ma/tamma-desktop/main/scripts/install.sh | sh</code></pre>
+        <p class="install-links">
+          <a href="https://github.com/Tam-ma/tamma-desktop#installation" target="_blank" rel="noopener noreferrer">
+            {tr("home.install.docs")} ↗
+          </a>
+        </p>
+      </section>
+
       <section aria-labelledby="compare">
         <h2 id="compare">{tr("home.compare")}</h2>
         <div class="grid two">
