@@ -7,11 +7,31 @@ import { pageProps, renderPage } from "../views/render";
 
 export const DEFAULT_DOWNLOAD_BASE = "https://github.com/Tam-ma/tamma-desktop/releases/latest";
 
+const PLATFORM_ASSETS = new Map<string, string>([
+  ["macos-arm64", "TammaDesktop-macos-arm64.dmg"],
+  ["macos-x64", "TammaDesktop-macos-x64.dmg"],
+  ["windows-x64", "TammaDesktop-windows-x64-setup.exe"],
+  ["linux-x64", "TammaDesktop-linux-x64.AppImage"],
+]);
+
+function trimTrailingSlashes(raw: string): string {
+  let out = raw;
+  while (out.endsWith("/")) out = out.slice(0, -1);
+  return out;
+}
+
 export const pageRoutes = new Hono<AppEnv>();
 
 pageRoutes.get("/", (c) =>
-  renderPage(c, HomePage({ ...pageProps(c), downloadBase: c.env.DOWNLOAD_BASE_URL || DEFAULT_DOWNLOAD_BASE })),
+  renderPage(c, HomePage({ ...pageProps(c), downloadBase: "/download" })),
 );
+
+pageRoutes.get("/download", (c) => {
+  const base = trimTrailingSlashes(c.env.DOWNLOAD_BASE_URL || DEFAULT_DOWNLOAD_BASE);
+  const platform = c.req.query("platform") ?? "";
+  const asset = PLATFORM_ASSETS.get(platform);
+  return c.redirect(asset ? `${base}/download/${asset}` : base, 302);
+});
 
 pageRoutes.get("/pricing", (c) => renderPage(c, PricingPage(pageProps(c))));
 

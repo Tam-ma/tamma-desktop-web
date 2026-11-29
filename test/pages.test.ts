@@ -17,6 +17,24 @@ describe("website & portal pages", () => {
     expect(html).toContain("separate product");
   });
 
+  it("redirects /download?platform=... to canonical GitHub release assets", async () => {
+    const h = await createHarness();
+    const cases: [string, string][] = [
+      ["macos-arm64", "https://github.com/Tam-ma/tamma-desktop/releases/latest/download/TammaDesktop-macos-arm64.dmg"],
+      ["macos-x64", "https://github.com/Tam-ma/tamma-desktop/releases/latest/download/TammaDesktop-macos-x64.dmg"],
+      ["windows-x64", "https://github.com/Tam-ma/tamma-desktop/releases/latest/download/TammaDesktop-windows-x64-setup.exe"],
+      ["linux-x64", "https://github.com/Tam-ma/tamma-desktop/releases/latest/download/TammaDesktop-linux-x64.AppImage"],
+    ];
+    for (const [platform, expected] of cases) {
+      const res = await h.request(`/download?platform=${platform}`);
+      expect(res.status).toBe(302);
+      expect(res.headers.get("location")).toBe(expected);
+    }
+    const fallback = await h.request("/download?platform=unknown");
+    expect(fallback.status).toBe(302);
+    expect(fallback.headers.get("location")).toBe("https://github.com/Tam-ma/tamma-desktop/releases/latest");
+  });
+
   it("switches to Arabic RTL via ?lang=ar and remembers it in a cookie", async () => {
     const h = await createHarness();
     const res = await h.request("/pricing?lang=ar");
