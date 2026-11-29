@@ -1,0 +1,137 @@
+# Deploying Tamma Desktop Web
+
+Target: **Cloudflare Workers + D1 + Workers Static Assets**, on a fresh
+Cloudflare account. The repo has no `account_id`, zone, route or secret in it.
+Wrangler picks the account from `wrangler login` (or `CLOUDFLARE_ACCOUNT_ID` +
+`CLOUDFLARE_API_TOKEN` in CI).
+
+Tamma Desktop is a **separate product** from Tamma SaaS. Use a separate
+Cloudflare Worker, D1 database, OAuth apps and Stripe products. Never reuse
+SaaS credentials here.
+
+## 1. One-time setup
+
+```sh
+pnpm install
+pnpm wrangler login
+
+# Create the D1 database, then paste the printed database_id into
+# wrangler.jsonc → d1_databases[0].database_id (an id is not a secret).
+pnpm wrangler d1 create tamma-desktop-web
+
+# Apply migrations
+pnpm db:migrate:remote
+```
+
+## 2. Secrets
+
+Set each one with `pnpm wrangler secret put <NAME>` (you'll be prompted for the value).
+
+| Secret | Required | What it is |
+| --- | --- | --- |
+| `SEAT_SIGNING_KEYS_JSON` | yes | Ed25519 seat-JWT keyring (format below). |
+| `SESSION_SECRET` | yes | ≥32 random chars. HMAC pepper for session ids (`openssl rand -base64 48`). |
+| `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | for GitHub sign-in | GitHub OAuth App. Callback: `https://<origin>/auth/github/callback`. |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | for Google sign-in | Google OAuth client (Web). Redirect URI: `https://<origin>/auth/google/callback`. Scopes: `openid email profile`. |
+| `RESEND_API_KEY` | for email sign-in | Resend API key. Without it, production hides email sign-in and the endpoint returns 503. |
+| `STRIPE_SECRET_KEY` | for billing | Stripe secret key (`sk_live_…` / `sk_test_…`) for the **Desktop** Stripe account/products. |
+| `STRIPE_WEBHOOK_SECRET` | for billing | Signing secret of the webhook endpoint (`whsec_…`). |
+| `STRIPE_PRICE_PRO` | for billing | Recurring Price id for **Tamma AI Pro**. |
+| `STRIPE_PRICE_TEAM` | for billing | Recurring Price id for **Tamma AI Team**. |
+| `TAMMA_BRAIN_URL` | optional | Base URL of tamma-brain (returned to desktops as `brain_url`, and used to send device revocations). |
+| `TAMMA_BRAIN_ADMIN_TOKEN` | optional | tamma-brain admin bearer, used to tombstone revoked devices (`POST /v1/devices/revoke`). |
+
+Plain (non-secret) vars live in `wrangler.jsonc → vars`: `ENVIRONMENT`,
+`SEAT_ISSUER` (default `tamma-desktop-id`), `SEAT_JWT_TTL_SECONDS` (60–3600,
+default 900), `EMAIL_FROM`, `DOWNLOAD_BASE_URL`, `TAMMA_SAAS_URL` and
+optionally `PUBLIC_ORIGIN`. Set `PUBLIC_ORIGIN` once a custom domain is
+attached. OAuth callbacks and device `verification_uri` are built from it.
+
+### Seat signing keys
+
+```sh
+# New keyring with one active key. Output goes straight to Wrangler, never to disk.
+node scripts/gen-seat-key.mjs seat-2026-11 | pnpm wrangler secret put SEAT_SIGNING_KEYS_JSON
+```
+
+Format:
+
+```json
+{
+  "active_kid": "seat-2026-11",
+  "keys": [
+    { "kid": "seat-2026-11", "public_key_b64url": "<32B>", "private_key_b64url": "<32B seed>" },
+    { "kid": "seat-2026-05", "public_key_b64url": "<32B>" }
+  ]
+}
+```
+
+- `kid` must satisfy tamma-brain `is_valid_id` (`[A-Za-z0-9._:-]{1,128}`).
+- Only `active_kid` needs a private key. Other entries are **grace keys**:
+  they're published for verification only, so tokens signed before a
+  rotation keep verifying until they expire.
+
+**Rotation:** generate a new entry (`--rotate`), add it to tamma-brain's
+`TAMMA_BRAIN_SEAT_PUBKEYS` first, then set it as `active_kid`. Keep the old
+entry without its private key. Remove it after `SEAT_JWT_TTL_SECONDS` has
+passed.
+
+### Wiring tamma-brain
+
+`GET https://<origin>/.well-known/tamma-seat-keys.json` returns the issuer,
+the audience, the public keys, and a ready-to-paste
+`tamma_brain_seat_pubkeys` string:
+
+```sh
+TAMMA_BRAIN_SEAT_ISSUER=tamma-desktop-id
+TAMMA_BRAIN_SEAT_AUDIENCE=tamma-brain
+TAMMA_BRAIN_SEAT_PUBKEYS=<value of tamma_brain_seat_pubkeys>
+```
+
+Every seat JWT carries `cnf.jkt`, so tamma-brain's default
+`TAMMA_BRAIN_DEVICE_BOOTSTRAP=cnf` works as is: the first device registered
+for a seat must hold the key that was approved in the browser.
+
+## 3. Stripe
+
+1. Create two recurring Prices (Tamma AI Pro, Tamma AI Team) on the Desktop Stripe account.
+2. Add a webhook endpoint `https://<origin>/api/v1/billing/stripe/webhook` with events
+   `checkout.session.completed`, `customer.subscription.created`,
+   `customer.subscription.updated`, `customer.subscription.deleted`,
+   `invoice.payment_failed`.
+3. Turn on the Customer Portal (Billing → Customer portal).
+
+Entitlement rules:
+- `active`, `trialing` and `past_due` keep the paid tier.
+- `canceled`, `unpaid` and `incomplete*` drop the account to `free` with `tamma_ai_enabled = 0`.
+- `invoice.payment_failed` marks the account `past_due` while Stripe is still
+  retrying. It downgrades when `next_payment_attempt` is null (final failure).
+
+## 4. Deploy
+
+```sh
+pnpm typecheck && pnpm test
+pnpm wrangler deploy
+```
+
+An hourly Cron Trigger (`17 * * * *`) deletes expired sessions, OAuth
+states, magic links and device requests.
+
+## 5. Recommended Cloudflare rules
+
+Add WAF rate-limiting rules (per IP) for `POST /api/v1/device/start`,
+`POST /auth/magic-link/start` and `POST /api/v1/token/refresh`. The app
+already throttles device polling (`slow_down`) and magic links per email
+(5 per 15 min). IP-level limits are best done at the edge.
+
+## Local development
+
+```sh
+cp .dev.vars.example .dev.vars   # fill SEAT_SIGNING_KEYS_JSON + SESSION_SECRET
+pnpm db:migrate:local
+pnpm dev                          # http://localhost:8787
+```
+
+With `ENVIRONMENT=development` and no `RESEND_API_KEY`, magic links are
+printed to the Wrangler console. That only happens in development, never in
+production.

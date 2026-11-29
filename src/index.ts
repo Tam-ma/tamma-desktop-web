@@ -1,0 +1,99 @@
+import { Hono } from "hono";
+import { getCookie, setCookie } from "hono/cookie";
+import type { AppEnv, Deps } from "./context";
+import type { Env } from "./env";
+import { loadSession } from "./lib/session";
+import { meRoutes, wellKnownRoutes } from "./routes/api";
+import { authRoutes } from "./routes/auth";
+import { billingRoutes } from "./routes/billing";
+import { deviceRoutes } from "./routes/device";
+import { pageRoutes } from "./routes/pages";
+import { pickLocale } from "./views/i18n";
+import { ErrorPage } from "./views/pages";
+import { pageProps, renderPage } from "./views/render";
+
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self'",
+  "img-src 'self' data: https:",
+  "connect-src 'self'",
+  "font-src 'self'",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "frame-ancestors 'none'",
+  // Billing forms 303-redirect to Stripe; browsers apply form-action to redirects.
+  "form-action 'self' https://checkout.stripe.com https://billing.stripe.com",
+].join("; ");
+
+export function createApp(overrides: Partial<Deps> = {}) {
+  const deps: Deps = {
+    fetch: overrides.fetch ?? ((input, init) => fetch(input, init)),
+    now: overrides.now ?? (() => Date.now()),
+    ...(overrides.emailSender ? { emailSender: overrides.emailSender } : {}),
+  };
+
+  const app = new Hono<AppEnv>();
+
+  app.use("*", async (c, next) => {
+    c.set("deps", deps);
+    const queryLang = c.req.query("lang");
+    const locale = pickLocale(queryLang, getCookie(c, "tdw_lang"), c.req.header("accept-language"));
+    if (queryLang === "en" || queryLang === "ar") {
+      setCookie(c, "tdw_lang", queryLang, { path: "/", sameSite: "Lax", secure: true, maxAge: 365 * 24 * 3600 });
+    }
+    c.set("locale", locale);
+    const theme = getCookie(c, "tdw_theme");
+    c.set("theme", theme === "light" || theme === "dark" ? theme : "system");
+    c.set("session", await loadSession(c));
+    await next();
+    c.header("Content-Security-Policy", CSP);
+    c.header("X-Content-Type-Options", "nosniff");
+    c.header("Referrer-Policy", "strict-origin-when-cross-origin");
+    c.header("X-Frame-Options", "DENY");
+    c.header("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+    c.header("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  });
+
+  app.get("/healthz", (c) => c.json({ ok: true }));
+  app.route("/.well-known", wellKnownRoutes);
+  app.route("/auth", authRoutes);
+  app.route("/api/v1", meRoutes);
+  app.route("/api/v1", deviceRoutes);
+  app.route("/api/v1/billing", billingRoutes);
+  app.route("/", pageRoutes);
+
+  app.notFound((c) => {
+    if (c.req.path.startsWith("/api/")) return c.json({ error: "not_found" }, 404);
+    return renderPage(c, ErrorPage({ ...pageProps(c), message: "error.notfound" }), 404);
+  });
+
+  app.onError((err, c) => {
+    // Never echo internals; never log request bodies, cookies or tokens.
+    console.error(`unhandled error on ${c.req.method} ${c.req.path}: ${err.name}`);
+    if (c.req.path.startsWith("/api/")) return c.json({ error: "internal_error" }, 500);
+    return c.text("Internal error", 500);
+  });
+
+  return app;
+}
+
+/** Hourly housekeeping: drop expired single-use rows. */
+export async function cleanupExpired(env: Env, now = Date.now()): Promise<void> {
+  const day = 24 * 60 * 60 * 1000;
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM sessions WHERE expires_at <= ?").bind(now),
+    env.DB.prepare("DELETE FROM magic_links WHERE expires_at <= ?").bind(now - day),
+    env.DB.prepare("DELETE FROM oauth_states WHERE expires_at <= ?").bind(now),
+    env.DB.prepare("DELETE FROM device_auth_requests WHERE expires_at <= ?").bind(now - day),
+  ]);
+}
+
+const app = createApp();
+
+export default {
+  fetch: app.fetch,
+  async scheduled(_controller: unknown, env: Env, ctx: { waitUntil(p: Promise<unknown>): void }) {
+    ctx.waitUntil(cleanupExpired(env));
+  },
+};

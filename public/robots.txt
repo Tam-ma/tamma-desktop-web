@@ -1,0 +1,5 @@
+User-agent: *
+Disallow: /account
+Disallow: /device
+Disallow: /api/
+Disallow: /auth/
