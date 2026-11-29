@@ -108,18 +108,25 @@ export function normalizeEmail(input: unknown): string | null {
  * contain backslashes or control characters, ≤512 chars. Anything else
  * falls back to `fallback`.
  */
-export function safeRedirect(input: unknown, fallback = "/account"): string {
-  if (typeof input !== "string" || input.length === 0 || input.length > 512) return fallback;
-  if (!input.startsWith("/") || input.startsWith("//") || input.startsWith("/\\")) return fallback;
-  for (let i = 0; i < input.length; i++) {
-    const c = input.charCodeAt(i);
-    if (c < 0x20 || c === 0x7f || c === 92 /* \ */) return fallback;
+function isPlainRelativePath(s: string): boolean {
+  if (s.length === 0 || s.length > 512) return false;
+  if (!s.startsWith("/") || s.startsWith("//") || s.startsWith("/\\")) return false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f || c === 92 /* \ */) return false;
   }
-  // Belt and braces: resolving against a dummy origin must stay on it.
+  return true;
+}
+
+export function safeRedirect(input: unknown, fallback = "/account"): string {
+  if (typeof input !== "string" || !isPlainRelativePath(input)) return fallback;
   try {
     const u = new URL(input, "https://same-origin.invalid");
     if (u.origin !== "https://same-origin.invalid") return fallback;
-    return u.pathname + u.search + u.hash;
+    // Dot-segment normalisation can turn "/a/..//evil" into "//evil":
+    // re-validate the *normalised* output, not just the raw input.
+    const out = u.pathname + u.search + u.hash;
+    return isPlainRelativePath(out) ? out : fallback;
   } catch {
     return fallback;
   }

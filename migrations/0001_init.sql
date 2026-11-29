@@ -24,6 +24,8 @@ CREATE TABLE accounts (
   stripe_subscription_id TEXT,
   subscription_status    TEXT,
   current_period_end     INTEGER,
+  -- `created` (seconds) of the newest Stripe event applied; older events are ignored.
+  last_stripe_event_at   INTEGER,
   created_at             INTEGER NOT NULL,
   updated_at             INTEGER NOT NULL
 );

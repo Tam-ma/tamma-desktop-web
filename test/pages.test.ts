@@ -32,6 +32,14 @@ describe("website & portal pages", () => {
     expect(await al.text()).toContain('lang="ar"');
   });
 
+  it("language toggle link can never become protocol-relative", async () => {
+    const h = await createHarness();
+    const html = await (await h.request("/.//evil.com")).text();
+    const href = html.match(/href="([^"]*lang=ar[^"]*)"/)?.[1];
+    expect(href).toBeDefined();
+    expect(href!.startsWith("//")).toBe(false);
+  });
+
   it("honours the theme cookie (Quiet Studio light/dark)", async () => {
     const h = await createHarness();
     expect(await (await h.request("/", { headers: { cookie: "tdw_theme=dark" } })).text()).toContain('data-theme="dark"');

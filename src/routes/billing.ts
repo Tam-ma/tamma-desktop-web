@@ -113,6 +113,7 @@ interface AccountRow {
   id: string;
   stripe_customer_id: string | null;
   stripe_subscription_id: string | null;
+  subscription_status: string | null;
 }
 
 interface StripeSubscription {
@@ -126,13 +127,13 @@ interface StripeSubscription {
 
 async function findAccount(c: Ctx, accountId: unknown, customerId: unknown): Promise<AccountRow | null> {
   if (typeof accountId === "string" && accountId.length > 0 && accountId.length <= 128) {
-    const row = await c.env.DB.prepare("SELECT id, stripe_customer_id, stripe_subscription_id FROM accounts WHERE id = ?")
+    const row = await c.env.DB.prepare("SELECT id, stripe_customer_id, stripe_subscription_id, subscription_status FROM accounts WHERE id = ?")
       .bind(accountId)
       .first<AccountRow>();
     if (row) return row;
   }
   if (typeof customerId === "string" && customerId.length > 0) {
-    return c.env.DB.prepare("SELECT id, stripe_customer_id, stripe_subscription_id FROM accounts WHERE stripe_customer_id = ?")
+    return c.env.DB.prepare("SELECT id, stripe_customer_id, stripe_subscription_id, subscription_status FROM accounts WHERE stripe_customer_id = ?")
       .bind(customerId)
       .first<AccountRow>();
   }
@@ -142,6 +143,7 @@ async function findAccount(c: Ctx, accountId: unknown, customerId: unknown): Pro
 async function setEntitlement(
   c: Ctx,
   accountId: string,
+  eventCreated: number,
   fields: {
     tier?: SeatTier;
     customerId?: string | null;
@@ -150,8 +152,8 @@ async function setEntitlement(
     periodEndMs?: number | null;
   },
 ) {
-  const sets: string[] = ["updated_at = ?"];
-  const binds: unknown[] = [c.var.deps.now()];
+  const sets: string[] = ["updated_at = ?", "last_stripe_event_at = ?"];
+  const binds: unknown[] = [c.var.deps.now(), eventCreated];
   if (fields.tier !== undefined) {
     sets.push("seat_tier = ?", "tamma_ai_enabled = ?");
     binds.push(fields.tier, fields.tier === "free" ? 0 : 1);
@@ -172,15 +174,21 @@ async function setEntitlement(
     sets.push("current_period_end = ?");
     binds.push(fields.periodEndMs);
   }
-  binds.push(accountId);
-  await c.env.DB.prepare(`UPDATE accounts SET ${sets.join(", ")} WHERE id = ?`)
+  binds.push(accountId, eventCreated);
+  // Out-of-order guard: Stripe does not guarantee delivery order, so an
+  // event older than the newest one already applied must not win.
+  await c.env.DB.prepare(
+    `UPDATE accounts SET ${sets.join(", ")} WHERE id = ? AND (last_stripe_event_at IS NULL OR last_stripe_event_at <= ?)`,
+  )
     .bind(...binds)
     .run();
 }
 
-async function handleSubscription(c: Ctx, sub: StripeSubscription, deleted: boolean) {
+async function handleSubscription(c: Ctx, ts: number, sub: StripeSubscription, deleted: boolean) {
   const account = await findAccount(c, sub.metadata?.account_id, sub.customer);
   if (!account) return;
+  // Canceled is terminal in Stripe: nothing may re-entitle that subscription id.
+  if (account.stripe_subscription_id === sub.id && account.subscription_status === "canceled") return;
   // Never let events for a superseded subscription clobber the current one.
   if (account.stripe_subscription_id && account.stripe_subscription_id !== sub.id && (deleted || !ENTITLED_STATUSES.has(sub.status ?? ""))) {
     return;
@@ -189,18 +197,20 @@ async function handleSubscription(c: Ctx, sub: StripeSubscription, deleted: bool
   const periodEnd = sub.current_period_end ?? item?.current_period_end;
   const periodEndMs = typeof periodEnd === "number" ? periodEnd * 1000 : null;
   if (deleted) {
-    await setEntitlement(c, account.id, { tier: "free", subscriptionId: null, status: "canceled", periodEndMs, customerId: sub.customer ?? null });
+    // Keep the canceled id recorded so stale events for it are rejected above.
+    await setEntitlement(c, account.id, ts, { tier: "free", subscriptionId: sub.id, status: "canceled", periodEndMs, customerId: sub.customer ?? null });
     return;
   }
   const status = sub.status ?? "incomplete";
   const plan = planFromPrice(c.env, item?.price?.id) ?? (sub.metadata?.plan === "pro" || sub.metadata?.plan === "team" ? sub.metadata.plan : null);
   const tier: SeatTier | undefined = ENTITLED_STATUSES.has(status) ? (plan ?? undefined) : "free";
   if (ENTITLED_STATUSES.has(status) && !plan) console.error("stripe subscription with unknown price; tier unchanged");
-  await setEntitlement(c, account.id, { tier, subscriptionId: sub.id, status, periodEndMs, customerId: sub.customer ?? null });
+  await setEntitlement(c, account.id, ts, { tier, subscriptionId: sub.id, status, periodEndMs, customerId: sub.customer ?? null });
 }
 
 async function handleCheckoutCompleted(
   c: Ctx,
+  ts: number,
   cs: {
     client_reference_id?: string | null;
     customer?: string | null;
@@ -215,7 +225,7 @@ async function handleCheckoutCompleted(
   if (!account) return;
   const plan = cs.metadata?.plan === "pro" || cs.metadata?.plan === "team" ? cs.metadata.plan : null;
   const paid = cs.payment_status === "paid" || cs.payment_status === "no_payment_required";
-  await setEntitlement(c, account.id, {
+  await setEntitlement(c, account.id, ts, {
     customerId: cs.customer ?? null,
     subscriptionId: cs.subscription ?? account.stripe_subscription_id,
     ...(paid && plan ? { tier: plan, status: "active" } : {}),
@@ -224,6 +234,7 @@ async function handleCheckoutCompleted(
 
 async function handleInvoiceFailed(
   c: Ctx,
+  ts: number,
   inv: {
     customer?: string;
     subscription?: string | null;
@@ -237,10 +248,10 @@ async function handleInvoiceFailed(
   if (subId && account.stripe_subscription_id && subId !== account.stripe_subscription_id) return;
   if (inv.next_payment_attempt === null || inv.next_payment_attempt === undefined) {
     // Final attempt failed (Stripe will not retry): downgrade now.
-    await setEntitlement(c, account.id, { tier: "free", status: "unpaid" });
+    await setEntitlement(c, account.id, ts, { tier: "free", status: "unpaid" });
   } else {
     // Stripe smart retries pending: keep access, flag the account.
-    await setEntitlement(c, account.id, { status: "past_due" });
+    await setEntitlement(c, account.id, ts, { status: "past_due" });
   }
 }
 
@@ -253,7 +264,7 @@ billingRoutes.post("/stripe/webhook", async (c) => {
   if (!(await verifyStripeSignature(raw, c.req.header("stripe-signature"), secret, now))) {
     return apiError(c, 400, "invalid_signature");
   }
-  let event: { id?: unknown; type?: unknown; data?: { object?: unknown } };
+  let event: { id?: unknown; type?: unknown; created?: unknown; data?: { object?: unknown } };
   try {
     event = JSON.parse(raw);
   } catch {
@@ -270,20 +281,22 @@ billingRoutes.post("/stripe/webhook", async (c) => {
   if ((claim.meta.changes ?? 0) === 0) return c.json({ received: true, duplicate: true });
 
   const obj = event.data.object as never;
+  // Event creation time orders state changes; fall back to receipt time.
+  const ts = typeof event.created === "number" && Number.isInteger(event.created) ? event.created : Math.floor(now / 1000);
   try {
     switch (event.type) {
       case "checkout.session.completed":
-        await handleCheckoutCompleted(c, obj);
+        await handleCheckoutCompleted(c, ts, obj);
         break;
       case "customer.subscription.created":
       case "customer.subscription.updated":
-        await handleSubscription(c, obj, false);
+        await handleSubscription(c, ts, obj, false);
         break;
       case "customer.subscription.deleted":
-        await handleSubscription(c, obj, true);
+        await handleSubscription(c, ts, obj, true);
         break;
       case "invoice.payment_failed":
-        await handleInvoiceFailed(c, obj);
+        await handleInvoiceFailed(c, ts, obj);
         break;
       default:
         break; // acknowledged, ignored

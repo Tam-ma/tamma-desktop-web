@@ -240,6 +240,12 @@ describe("safeRedirect", () => {
   it("only allows same-origin relative paths", () => {
     expect(safeRedirect("/account")).toBe("/account");
     expect(safeRedirect("/device?code=AB")).toBe("/device?code=AB");
+    // Dot-segment normalisation must not produce a protocol-relative URL.
+    for (const dot of ["/a/..//evil.com", "/./\u002fevil.com", "/.//evil.com", "/x/../..//evil.com/p?q=1"]) {
+      const out = safeRedirect(dot);
+      expect(out.startsWith("//")).toBe(false);
+      expect(new URL(out, "https://desktop.test").origin).toBe("https://desktop.test");
+    }
     for (const bad of ["", "account", "//evil", "/\\evil", "\\\\evil", "https://evil", "/a\nb", "/a\\b", undefined, 42, "/" + "a".repeat(600)]) {
       expect(safeRedirect(bad)).toBe("/account");
     }

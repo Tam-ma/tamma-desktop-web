@@ -94,7 +94,32 @@ describe("Stripe webhook → account entitlement", () => {
     await sendEvent(h, subEvent("evt_a", "customer.subscription.created", { id: "sub_1", customer: "cus_1", status: "active", metadata: { account_id: accountId }, items: { data: [{ price: { id: "price_pro" } }] } }));
     expect(account(h, accountId)).toMatchObject({ seat_tier: "pro", tamma_ai_enabled: 1 });
     await sendEvent(h, subEvent("evt_b", "customer.subscription.deleted", { id: "sub_1", customer: "cus_1", status: "canceled", metadata: {} }));
-    expect(account(h, accountId)).toMatchObject({ seat_tier: "free", tamma_ai_enabled: 0, subscription_status: "canceled", stripe_subscription_id: null });
+    expect(account(h, accountId)).toMatchObject({ seat_tier: "free", tamma_ai_enabled: 0, subscription_status: "canceled", stripe_subscription_id: "sub_1" });
+  });
+
+  it("ignores out-of-order events: a stale 'active' update cannot re-entitle after deletion", async () => {
+    const t = Math.floor(h.clock.now / 1000);
+    const active = (id: string, created: number) => ({
+      ...subEvent(id, "customer.subscription.updated", { id: "sub_1", customer: "cus_1", status: "active", metadata: { account_id: accountId }, items: { data: [{ price: { id: "price_pro" } }] } }),
+      created,
+    });
+    await sendEvent(h, active("evt_1", t - 100));
+    await sendEvent(h, { ...subEvent("evt_del", "customer.subscription.deleted", { id: "sub_1", customer: "cus_1", status: "canceled" }), created: t });
+    expect(account(h, accountId)).toMatchObject({ seat_tier: "free", tamma_ai_enabled: 0 });
+    // Delivered late (older created) — and even a newer-stamped replay of the canceled id — must not re-grant.
+    await sendEvent(h, active("evt_late", t - 50));
+    await sendEvent(h, active("evt_newer", t + 50));
+    expect(account(h, accountId)).toMatchObject({ seat_tier: "free", tamma_ai_enabled: 0, subscription_status: "canceled" });
+    // A genuinely new subscription still upgrades.
+    await sendEvent(h, { ...subEvent("evt_new", "customer.subscription.created", { id: "sub_2", customer: "cus_1", status: "active", items: { data: [{ price: { id: "price_team" } }] } }), created: t + 60 });
+    expect(account(h, accountId)).toMatchObject({ seat_tier: "team", tamma_ai_enabled: 1, stripe_subscription_id: "sub_2" });
+  });
+
+  it("ignores an older past_due/unpaid event after a newer active one", async () => {
+    const t = Math.floor(h.clock.now / 1000);
+    await sendEvent(h, { ...subEvent("evt_a", "customer.subscription.updated", { id: "sub_1", customer: "cus_1", status: "active", metadata: { account_id: accountId }, items: { data: [{ price: { id: "price_pro" } }] } }), created: t });
+    await sendEvent(h, { ...subEvent("evt_b", "customer.subscription.updated", { id: "sub_1", customer: "cus_1", status: "unpaid", items: { data: [{ price: { id: "price_pro" } }] } }), created: t - 10 });
+    expect(account(h, accountId)).toMatchObject({ seat_tier: "pro", tamma_ai_enabled: 1, subscription_status: "active" });
   });
 
   it("ignores deletion of a superseded subscription", async () => {

@@ -1,5 +1,6 @@
 import type { Child } from "hono/jsx";
 import type { SessionUser } from "../context";
+import { safeRedirect } from "../lib/validate";
 import { dir, t, type Locale } from "./i18n";
 
 export interface PageProps {
@@ -13,7 +14,7 @@ export interface PageProps {
 
 function langHref(path: string, locale: Locale): string {
   const next = locale === "ar" ? "en" : "ar";
-  const u = new URL(path, "https://x.invalid");
+  const u = new URL(safeRedirect(path, "/"), "https://x.invalid");
   u.searchParams.set("lang", next);
   return u.pathname + u.search;
 }
