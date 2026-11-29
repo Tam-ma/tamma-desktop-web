@@ -1,0 +1,42 @@
+// Tamma Desktop Web — Cloudflare Workers + D1 + Workers Static Assets.
+//
+// Intentionally contains NO account_id, zone, route or secret. Wrangler picks
+// the account from `wrangler login` / CLOUDFLARE_ACCOUNT_ID. Secrets are set
+// with `wrangler secret put <NAME>` — see docs/DEPLOY.md.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tamma-desktop-web",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-11-01",
+  "workers_dev": true,
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "none"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tamma-desktop-web",
+      // Replace with the id printed by `wrangler d1 create tamma-desktop-web`.
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "triggers": {
+    "crons": ["17 * * * *"]
+  },
+  "observability": {
+    "enabled": true
+  },
+  "vars": {
+    "ENVIRONMENT": "production",
+    "SEAT_ISSUER": "tamma-desktop-id",
+    "SEAT_JWT_TTL_SECONDS": "900",
+    "EMAIL_FROM": "Tamma Desktop <no-reply@example.com>",
+    "DOWNLOAD_BASE_URL": "https://github.com/Tam-ma/tamma-desktop/releases/latest",
+    "TAMMA_SAAS_URL": "https://github.com/Tam-ma/tamma"
+    // PUBLIC_ORIGIN: set to your canonical origin (e.g. "https://desktop.example.com")
+    // once a custom domain is attached; defaults to the request origin.
+  }
+}

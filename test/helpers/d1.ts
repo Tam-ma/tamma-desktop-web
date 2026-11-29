@@ -1,0 +1,63 @@
+/**
+ * D1-compatible shim over Node's built-in `node:sqlite` so tests run the real
+ * SQL (migrations, RETURNING, ON CONFLICT) without miniflare or native deps.
+ * Like D1, it rejects `undefined`/boolean bindings (node:sqlite throws).
+ */
+import { readFileSync } from "node:fs";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import type { Db, DbStatement } from "../../src/env";
+
+class Statement implements DbStatement {
+  constructor(
+    private readonly db: DatabaseSync,
+    readonly sql: string,
+    readonly params: unknown[] = [],
+  ) {}
+  bind(...values: unknown[]): DbStatement {
+    return new Statement(this.db, this.sql, values);
+  }
+  private args(): SQLInputValue[] {
+    return this.params as SQLInputValue[];
+  }
+  async first<T>(): Promise<T | null> {
+    const row = this.db.prepare(this.sql).get(...this.args());
+    return (row as T | undefined) ?? null;
+  }
+  async all<T>(): Promise<{ results: T[] }> {
+    return { results: this.db.prepare(this.sql).all(...this.args()) as T[] };
+  }
+  async run(): Promise<{ meta: { changes: number } }> {
+    const r = this.db.prepare(this.sql).run(...this.args());
+    return { meta: { changes: Number(r.changes) } };
+  }
+  runSync(): void {
+    this.db.prepare(this.sql).run(...this.args());
+  }
+}
+
+export class TestD1 implements Db {
+  readonly raw: DatabaseSync;
+  constructor() {
+    this.raw = new DatabaseSync(":memory:");
+    this.raw.exec("PRAGMA foreign_keys = ON;");
+    this.raw.exec(readFileSync(new URL("../../migrations/0001_init.sql", import.meta.url), "utf8"));
+  }
+  prepare(sql: string): DbStatement {
+    return new Statement(this.raw, sql);
+  }
+  async batch(statements: DbStatement[]): Promise<unknown[]> {
+    this.raw.exec("BEGIN");
+    try {
+      for (const s of statements) (s as Statement).runSync();
+      this.raw.exec("COMMIT");
+    } catch (e) {
+      this.raw.exec("ROLLBACK");
+      throw e;
+    }
+    return statements.map(() => ({ success: true }));
+  }
+  /** Synchronous convenience for assertions. */
+  get<T>(sql: string, ...params: SQLInputValue[]): T | undefined {
+    return this.raw.prepare(sql).get(...params) as T | undefined;
+  }
+}

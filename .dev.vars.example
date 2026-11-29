@@ -1,0 +1,31 @@
+# Copy to .dev.vars for `pnpm dev` (wrangler dev). NEVER commit .dev.vars.
+# Production values are set with `wrangler secret put <NAME>` — see docs/DEPLOY.md.
+
+# Local conveniences: dev email sink prints magic links to the wrangler console.
+ENVIRONMENT=development
+PUBLIC_ORIGIN=http://localhost:8787
+
+# Ed25519 seat-signing keyring. Generate with: pnpm keys:generate seat-dev
+SEAT_SIGNING_KEYS_JSON=
+# ≥32 random chars, e.g. `openssl rand -base64 48`
+SESSION_SECRET=
+
+# GitHub OAuth app (callback: <origin>/auth/github/callback)
+GITHUB_CLIENT_ID=
+GITHUB_CLIENT_SECRET=
+# Google OAuth client (callback: <origin>/auth/google/callback)
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+
+# Stripe (Tamma Desktop products only — not Tamma SaaS)
+STRIPE_SECRET_KEY=
+STRIPE_WEBHOOK_SECRET=
+STRIPE_PRICE_PRO=
+STRIPE_PRICE_TEAM=
+
+# Optional: Resend for magic-link email (otherwise dev sink in development)
+RESEND_API_KEY=
+
+# Optional: tamma-brain integration
+TAMMA_BRAIN_URL=
+TAMMA_BRAIN_ADMIN_TOKEN=

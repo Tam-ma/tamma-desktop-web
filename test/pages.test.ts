@@ -1,0 +1,113 @@
+import { describe, expect, it } from "vitest";
+import { createHarness, deviceKeyThumbprint } from "./helpers/harness";
+
+describe("website & portal pages", () => {
+  it("renders the landing page with downloads, free vs Tamma AI, and the separate SaaS link", async () => {
+    const h = await createHarness({ TAMMA_SAAS_URL: "https://saas.example" });
+    const res = await h.request("/");
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html.startsWith("<!doctype html>")).toBe(true);
+    expect(html).toContain('<html lang="en" dir="ltr"');
+    for (const p of ["macos-arm64", "macos-x64", "windows-x64", "linux-x64"]) expect(html).toContain(`data-platform="${p}"`);
+    expect(html).toContain("Basic Local Orchestrator");
+    expect(html).toContain("$0");
+    expect(html).toContain("Tamma AI");
+    expect(html).toContain('href="https://saas.example"');
+    expect(html).toContain("separate product");
+  });
+
+  it("switches to Arabic RTL via ?lang=ar and remembers it in a cookie", async () => {
+    const h = await createHarness();
+    const res = await h.request("/pricing?lang=ar");
+    const html = await res.text();
+    expect(html).toContain('<html lang="ar" dir="rtl"');
+    expect(html).toContain("الأسعار");
+    expect(html).toContain("Tamma AI Pro");
+    expect(res.headers.getSetCookie().some((c) => c.startsWith("tdw_lang=ar"))).toBe(true);
+    const again = await h.request("/login", { headers: { cookie: "tdw_lang=ar" } });
+    expect(await again.text()).toContain('dir="rtl"');
+    // Accept-Language fallback.
+    const al = await h.request("/", { headers: { "accept-language": "ar-EG,ar;q=0.9" } });
+    expect(await al.text()).toContain('lang="ar"');
+  });
+
+  it("language toggle link can never become protocol-relative", async () => {
+    const h = await createHarness();
+    const html = await (await h.request("/.//evil.com")).text();
+    const href = html.match(/href="([^"]*lang=ar[^"]*)"/)?.[1];
+    expect(href).toBeDefined();
+    expect(href!.startsWith("//")).toBe(false);
+  });
+
+  it("honours the theme cookie (Quiet Studio light/dark)", async () => {
+    const h = await createHarness();
+    expect(await (await h.request("/", { headers: { cookie: "tdw_theme=dark" } })).text()).toContain('data-theme="dark"');
+    expect(await (await h.request("/")).text()).toContain('data-theme="system"');
+  });
+
+  it("login page lists configured providers and magic link", async () => {
+    const h = await createHarness();
+    const html = await (await h.request("/login?next=%2Fdevice%3Fcode%3DBCDF-GHJK")).text();
+    expect(html).toContain('href="/auth/github/start?redirect_to=%2Fdevice%3Fcode%3DBCDF-GHJK"');
+    expect(html).toContain("/auth/google/start");
+    expect(html).toContain('action="/auth/magic-link/start"');
+    const noGoogle = await createHarness({ GOOGLE_CLIENT_ID: undefined });
+    expect(await (await noGoogle.request("/login")).text()).not.toContain("/auth/google/start");
+  });
+
+  it("/device redirects anonymous users to login with the code preserved", async () => {
+    const h = await createHarness();
+    const res = await h.request("/device?code=bcdf-ghjk");
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe("/login?next=%2Fdevice%3Fcode%3DBCDF-GHJK");
+  });
+
+  it("/device escapes the device label (no stored XSS) and shows approve/deny with CSRF", async () => {
+    const h = await createHarness();
+    const jkt = await deviceKeyThumbprint();
+    const start = (await (await h.postJson("/api/v1/device/start", { device_id: "dev-1", key_thumbprint: jkt, label: '<script>alert("x")</script>' })).json()) as { user_code: string };
+    const { jar, csrf } = await h.login();
+    const html = await (await h.request(`/device?code=${start.user_code}`, { jar })).text();
+    expect(html).not.toContain("<script>alert");
+    expect(html).toContain("&lt;script&gt;");
+    expect(html).toContain('action="/api/v1/device/approve"');
+    expect(html).toContain('action="/api/v1/device/deny"');
+    expect(html).toContain(`value="${csrf}"`);
+    // No-JS form approve.
+    const form = await h.postForm("/api/v1/device/approve", { user_code: start.user_code, csrf_token: csrf }, { jar });
+    expect(form.status).toBe(303);
+    expect(form.headers.get("location")).toBe("/device?result=approved");
+    expect(await (await h.request("/device?result=approved", { jar })).text()).toContain("Device approved");
+    // Unknown code shows a friendly notice.
+    expect(await (await h.request("/device?code=ZZZZ-ZZZZ", { jar })).text()).toContain("invalid, expired");
+  });
+
+  it("/account requires a session and shows plan, billing and devices", async () => {
+    const h = await createHarness();
+    expect((await h.request("/account")).headers.get("location")).toBe("/login?next=%2Faccount");
+    const { jar, accountId } = await h.login("me@example.com");
+    let html = await (await h.request("/account", { jar })).text();
+    expect(html).toContain("me@example.com");
+    expect(html).toContain('data-tier="free"');
+    expect(html).toContain('href="/pricing"');
+    expect(html).toContain("No devices connected yet");
+    h.db.raw.prepare("UPDATE accounts SET seat_tier = 'pro', tamma_ai_enabled = 1, stripe_customer_id = 'cus_1' WHERE id = ?").run(accountId);
+    html = await (await h.request("/account?lang=ar", { jar })).text();
+    expect(html).toContain('dir="rtl"');
+    expect(html).toContain("Tamma AI Pro");
+    expect(html).toContain('action="/api/v1/billing/portal"');
+  });
+
+  it("sets security headers and returns JSON 404s under /api", async () => {
+    const h = await createHarness();
+    const res = await h.request("/");
+    expect(res.headers.get("content-security-policy")).toContain("script-src 'self'");
+    expect(res.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    const api = await h.request("/api/v1/nope");
+    expect(api.status).toBe(404);
+    expect(await api.json()).toEqual({ error: "not_found" });
+    expect((await h.request("/nope")).status).toBe(404);
+  });
+});

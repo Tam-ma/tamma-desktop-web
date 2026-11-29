@@ -1,0 +1,64 @@
+/**
+ * Minimal structural D1 interface. `D1Database` from Cloudflare satisfies it
+ * at runtime; tests back it with `node:sqlite`. Declaring it here keeps `src/`
+ * free of Workers-only global types so it typechecks under Node as well.
+ */
+export interface DbStatement {
+  bind(...values: unknown[]): DbStatement;
+  first<T = Record<string, unknown>>(): Promise<T | null>;
+  all<T = Record<string, unknown>>(): Promise<{ results: T[] }>;
+  run(): Promise<{ meta: { changes?: number } }>;
+}
+
+export interface Db {
+  prepare(sql: string): DbStatement;
+  batch(statements: DbStatement[]): Promise<unknown[]>;
+}
+
+export interface AssetsFetcher {
+  fetch(request: Request): Promise<Response>;
+}
+
+export interface Env {
+  DB: Db;
+  ASSETS?: AssetsFetcher;
+
+  // ---- plain vars (wrangler.jsonc "vars") ----
+  /** "production" | "development" | "test". Anything but "production" enables dev conveniences. */
+  ENVIRONMENT?: string;
+  /** Canonical public origin, e.g. https://desktop.example.com. Defaults to the request origin. */
+  PUBLIC_ORIGIN?: string;
+  /** Seat JWT `iss`. Defaults to "tamma-desktop-id". */
+  SEAT_ISSUER?: string;
+  /** Seat JWT lifetime in seconds (60..3600). Defaults to 900. */
+  SEAT_JWT_TTL_SECONDS?: string;
+  /** Sender address for magic-link email. */
+  EMAIL_FROM?: string;
+  /** Base URL for desktop downloads (GitHub releases page or CDN). */
+  DOWNLOAD_BASE_URL?: string;
+  /** Link to the separate Tamma SaaS product. */
+  TAMMA_SAAS_URL?: string;
+
+  // ---- secrets (wrangler secret put) ----
+  SEAT_SIGNING_KEYS_JSON?: string;
+  SESSION_SECRET?: string;
+  GITHUB_CLIENT_ID?: string;
+  GITHUB_CLIENT_SECRET?: string;
+  GOOGLE_CLIENT_ID?: string;
+  GOOGLE_CLIENT_SECRET?: string;
+  STRIPE_SECRET_KEY?: string;
+  STRIPE_WEBHOOK_SECRET?: string;
+  STRIPE_PRICE_PRO?: string;
+  STRIPE_PRICE_TEAM?: string;
+  RESEND_API_KEY?: string;
+  TAMMA_BRAIN_URL?: string;
+  TAMMA_BRAIN_ADMIN_TOKEN?: string;
+}
+
+export type SeatTier = "free" | "pro" | "team" | "enterprise";
+
+export const SEAT_TIERS: readonly SeatTier[] = ["free", "pro", "team", "enterprise"];
+
+export function isSeatTier(v: unknown): v is SeatTier {
+  return typeof v === "string" && (SEAT_TIERS as readonly string[]).includes(v);
+}
