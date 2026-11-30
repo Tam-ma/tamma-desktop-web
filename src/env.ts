@@ -53,6 +53,8 @@ export interface Env {
   RESEND_API_KEY?: string;
   TAMMA_BRAIN_URL?: string;
   TAMMA_BRAIN_ADMIN_TOKEN?: string;
+  /** Comma-separated allowlist of admin emails for `/admin` Brainalytics console. Fail-closed when unset/empty. */
+  ADMIN_EMAILS?: string;
 }
 
 export type SeatTier = "free" | "pro" | "team" | "enterprise";

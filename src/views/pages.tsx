@@ -1,4 +1,5 @@
 import type { SeatTier } from "../env";
+import type { BrainAnalyticsSnapshot, BrainCellInfo, BrainErrorReason, BrainPackInfo } from "../lib/brain";
 import { t, type Locale, type MessageKey } from "./i18n";
 import { Layout, type PageProps } from "./layout";
 
@@ -451,6 +452,485 @@ export function ErrorPage(props: PageProps & { message: MessageKey }) {
         <a class="btn" href="/login">
           {tr("error.back")}
         </a>
+      </section>
+    </Layout>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Brainalytics Admin Console
+// ---------------------------------------------------------------------------
+
+export interface D1AdminSummary {
+  totalAccounts: number;
+  byTier: Record<SeatTier, number>;
+  tammaAiEnabled: number;
+  activeDevices: number;
+  revokedDevices: number;
+}
+
+export interface AdminAccountRow {
+  account_id: string;
+  email: string;
+  seat_tier: SeatTier;
+  tamma_ai_enabled: boolean;
+  subscription_status: string | null;
+  created_at: number;
+}
+
+export interface AdminDeviceRow {
+  device_id: string;
+  account_id: string;
+  user_id: string;
+  email: string;
+  label: string | null;
+  last_seen_at: number | null;
+  created_at: number;
+}
+
+function fmtUptime(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`;
+  const mins = Math.floor(seconds / 60);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remM = mins % 60;
+  if (hrs < 24) return `${hrs}h ${remM}m`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ${hrs % 24}h`;
+}
+
+function statusPillClass(status: string): string {
+  if (status === "active") return "pill ok";
+  if (status === "draining" || status === "canary") return "pill warn";
+  if (status === "offline" || status === "retired") return "pill danger";
+  return "pill";
+}
+
+export function AdminPage(
+  props: PageProps & {
+    d1: D1AdminSummary;
+    accounts: AdminAccountRow[];
+    devices: AdminDeviceRow[];
+    brainConfigured: boolean;
+    brainError: BrainErrorReason | null;
+    analytics: BrainAnalyticsSnapshot | null;
+    cells: BrainCellInfo[];
+    packs: BrainPackInfo[];
+    okNotice: string | null;
+    errNotice: string | null;
+  },
+) {
+  const tr = (k: MessageKey) => t(props.locale, k);
+  const s = props.session!;
+  const a = props.analytics;
+  const activeRoutes = a ? a.routes.filter((r) => r.total > 0) : [];
+  const shownRoutes = activeRoutes.length > 0 ? activeRoutes : (a?.routes ?? []);
+
+  return (
+    <Layout {...props} title={tr("admin.title")}>
+      <section class="admin-head">
+        <div>
+          <h1>{tr("admin.title")}</h1>
+          <p class="muted-text">{tr("admin.lead")}</p>
+        </div>
+        <div class="admin-actions">
+          <a class="btn small" href="/admin">
+            {tr("admin.refresh")}
+          </a>
+          <a class="btn small" href="/api/v1/admin/analytics">
+            {tr("admin.json")}
+          </a>
+        </div>
+      </section>
+
+      {props.okNotice ? (
+        <p class="notice ok" role="status">
+          {tr("admin.notice.ok")} <code dir="ltr">{props.okNotice}</code>
+        </p>
+      ) : null}
+      {props.errNotice ? (
+        <p class="notice warn" role="alert">
+          {tr("admin.notice.err")} <code dir="ltr">{props.errNotice}</code>
+        </p>
+      ) : null}
+      {!props.brainConfigured ? (
+        <p class="notice warn" role="status">
+          {tr("admin.brain.unconfigured")}
+        </p>
+      ) : props.brainError === "unauthorized" ? (
+        <p class="notice warn" role="alert">
+          {tr("admin.brain.unauthorized")}
+        </p>
+      ) : props.brainError ? (
+        <p class="notice warn" role="alert">
+          {tr("admin.brain.unreachable")}
+        </p>
+      ) : null}
+
+      <section class="kpi-grid" aria-label={tr("admin.title")}>
+        <div class="kpi">
+          <p class="kpi-label">{tr("admin.kpi.accounts")}</p>
+          <p class="kpi-value">{props.d1.totalAccounts}</p>
+          <p class="kpi-sub" dir="ltr">
+            free:{props.d1.byTier.free} · pro:{props.d1.byTier.pro} · team:{props.d1.byTier.team} · ent:{props.d1.byTier.enterprise}
+          </p>
+        </div>
+        <div class="kpi">
+          <p class="kpi-label">{tr("admin.kpi.tammaAi")}</p>
+          <p class="kpi-value">{props.d1.tammaAiEnabled}</p>
+        </div>
+        <div class="kpi">
+          <p class="kpi-label">{tr("admin.kpi.devices")}</p>
+          <p class="kpi-value">{props.d1.activeDevices}</p>
+          <p class="kpi-sub" dir="ltr">
+            revoked: {props.d1.revokedDevices}
+          </p>
+        </div>
+        <div class="kpi">
+          <p class="kpi-label">{tr("admin.kpi.runs")}</p>
+          <p class="kpi-value">{a ? a.totals.runs_started : "—"}</p>
+          {a ? (
+            <p class="kpi-sub" dir="ltr">
+              children: {a.totals.children_spawned}
+            </p>
+          ) : null}
+        </div>
+        <div class="kpi">
+          <p class="kpi-label">{tr("admin.kpi.requests")}</p>
+          <p class="kpi-value">{a ? a.totals.requests_total : "—"}</p>
+          {a ? (
+            <p class="kpi-sub" dir="ltr">
+              2xx:{a.totals.status_2xx} · 4xx:{a.totals.status_4xx} · 5xx:{a.totals.status_5xx}
+            </p>
+          ) : null}
+        </div>
+        <div class="kpi">
+          <p class="kpi-label">{tr("admin.kpi.uptime")}</p>
+          <p class="kpi-value" dir="ltr">
+            {a ? fmtUptime(a.uptime_seconds) : "—"}
+          </p>
+          {a ? (
+            <p class="kpi-sub" dir="ltr">
+              {a.backend}
+            </p>
+          ) : null}
+        </div>
+      </section>
+
+      {a ? (
+        <>
+          <section class="panel">
+            <h2>{tr("admin.section.runtime")}</h2>
+            <dl class="facts">
+              <dt>{tr("admin.metric.backend")}</dt>
+              <dd>
+                <code dir="ltr">{a.backend}</code>
+              </dd>
+              <dt>{tr("admin.metric.audit")}</dt>
+              <dd>
+                <span class={a.audit_healthy ? "pill ok" : "pill danger"}>
+                  {a.audit_healthy ? tr("admin.metric.healthy") : tr("admin.metric.degraded")}
+                </span>
+              </dd>
+              <dt>{tr("admin.metric.children")}</dt>
+              <dd>{a.totals.children_spawned}</dd>
+              <dt>{tr("admin.metric.replays")}</dt>
+              <dd>{a.totals.idempotent_replays}</dd>
+              <dt>{tr("admin.metric.authFail")}</dt>
+              <dd>{a.totals.auth_failures}</dd>
+              <dt>{tr("admin.metric.entitlement")}</dt>
+              <dd>{a.totals.entitlement_denied}</dd>
+              <dt>{tr("admin.metric.rateLimit")}</dt>
+              <dd>{a.totals.rate_limited}</dd>
+              <dt>{tr("admin.metric.anomaly")}</dt>
+              <dd>{a.totals.anomaly_blocked}</dd>
+              <dt>{tr("admin.metric.revoked")}</dt>
+              <dd>{a.totals.devices_revoked}</dd>
+              <dt>{tr("admin.metric.cellFail")}</dt>
+              <dd>{a.totals.cell_failures}</dd>
+              <dt>{tr("admin.metric.auditWritten")}</dt>
+              <dd>{a.totals.audit_written}</dd>
+              <dt>{tr("admin.metric.auditDropped")}</dt>
+              <dd>{a.totals.audit_dropped}</dd>
+            </dl>
+          </section>
+
+          <section class="panel">
+            <h2>{tr("admin.section.routes")}</h2>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>{tr("admin.col.route")}</th>
+                    <th class="num">{tr("admin.col.total")}</th>
+                    <th class="num">2xx</th>
+                    <th class="num">4xx</th>
+                    <th class="num">5xx</th>
+                    <th class="num">{tr("admin.col.avg")}</th>
+                    <th class="num">{tr("admin.col.p50")}</th>
+                    <th class="num">{tr("admin.col.p95")}</th>
+                    <th class="num">{tr("admin.col.p99")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {shownRoutes.map((r) => (
+                    <tr>
+                      <td>
+                        <code dir="ltr">{r.route}</code>
+                      </td>
+                      <td class="num">{r.total}</td>
+                      <td class="num">{r.status_2xx}</td>
+                      <td class="num">{r.status_4xx}</td>
+                      <td class="num">{r.status_5xx}</td>
+                      <td class="num">{r.avg_ms.toFixed(2)}</td>
+                      <td class="num">{r.p50_ms.toFixed(2)}</td>
+                      <td class="num">{r.p95_ms.toFixed(2)}</td>
+                      <td class="num">{r.p99_ms.toFixed(2)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </>
+      ) : null}
+
+      <section class="panel">
+        <h2>{tr("admin.section.cells")}</h2>
+        {props.cells.length === 0 ? (
+          <p class="muted-text">{tr("admin.cells.none")}</p>
+        ) : (
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>{tr("admin.col.cell")}</th>
+                  <th>{tr("admin.col.pool")}</th>
+                  <th>{tr("admin.col.region")}</th>
+                  <th>{tr("admin.col.status")}</th>
+                  <th class="num">{tr("admin.col.weight")}</th>
+                  <th>{tr("admin.col.actions")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {props.cells.map((cell) => (
+                  <tr>
+                    <td>
+                      <code dir="ltr">{cell.cell_id}</code>
+                      <div>
+                        <small class="muted-text" dir="ltr">
+                          {cell.base_url}
+                        </small>
+                      </div>
+                    </td>
+                    <td>
+                      <span class="pill">{cell.pool}</span>
+                    </td>
+                    <td>{cell.region || "—"}</td>
+                    <td>
+                      <span class={statusPillClass(cell.status)}>{cell.status}</span>
+                    </td>
+                    <td class="num">{cell.weight}</td>
+                    <td>
+                      <div class="action-group">
+                        {cell.status === "active" ? (
+                          <form method="post" action="/api/v1/admin/cells/drain">
+                            <input type="hidden" name="csrf_token" value={s.csrfToken} />
+                            <input type="hidden" name="cell_id" value={cell.cell_id} />
+                            <button class="btn small" type="submit">
+                              {tr("admin.action.drain")}
+                            </button>
+                          </form>
+                        ) : null}
+                        {cell.status !== "offline" ? (
+                          <form method="post" action="/api/v1/admin/cells/offline">
+                            <input type="hidden" name="csrf_token" value={s.csrfToken} />
+                            <input type="hidden" name="cell_id" value={cell.cell_id} />
+                            <button class="btn danger small" type="submit">
+                              {tr("admin.action.offline")}
+                            </button>
+                          </form>
+                        ) : null}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {props.brainConfigured ? (
+          <details class="admin-details">
+            <summary>{tr("admin.cells.registerTitle")}</summary>
+            <form method="post" action="/api/v1/admin/cells/register">
+              <input type="hidden" name="csrf_token" value={s.csrfToken} />
+              <div class="form-grid">
+                <div class="field">
+                  <label for="cell_id">{tr("admin.col.cell")}</label>
+                  <input id="cell_id" name="cell_id" type="text" required maxlength={128} dir="ltr" placeholder="cell-desktop-eu-1" />
+                </div>
+                <div class="field">
+                  <label for="pool">{tr("admin.col.pool")}</label>
+                  <select id="pool" name="pool" required>
+                    <option value="desktop">desktop</option>
+                    <option value="saas">saas</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="base_url">{tr("admin.cells.baseUrl")}</label>
+                  <input id="base_url" name="base_url" type="text" required maxlength={256} dir="ltr" placeholder="http://cell-desktop-1:5000" />
+                </div>
+                <div class="field">
+                  <label for="region">{tr("admin.col.region")}</label>
+                  <input id="region" name="region" type="text" maxlength={64} dir="ltr" placeholder="eu-central" />
+                </div>
+                <div class="field">
+                  <label for="weight">{tr("admin.col.weight")}</label>
+                  <input id="weight" name="weight" type="text" value="100" dir="ltr" />
+                </div>
+                <div class="field">
+                  <label for="max_tenants">{tr("admin.cells.maxTenants")}</label>
+                  <input id="max_tenants" name="max_tenants" type="text" value="0" dir="ltr" />
+                </div>
+              </div>
+              <div class="row">
+                <button class="btn primary small" type="submit">
+                  {tr("admin.action.registerCell")}
+                </button>
+              </div>
+            </form>
+          </details>
+        ) : null}
+      </section>
+
+      <section class="panel">
+        <h2>{tr("admin.section.packs")}</h2>
+        {props.packs.length === 0 ? (
+          <p class="muted-text">{tr("admin.packs.none")}</p>
+        ) : (
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>{tr("admin.col.pack")}</th>
+                  <th>{tr("admin.col.status")}</th>
+                  <th>{tr("admin.col.workflows")}</th>
+                  <th>{tr("admin.col.actions")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {props.packs.map((pack) => (
+                  <tr>
+                    <td>
+                      <code dir="ltr">{pack.pack_version}</code>
+                    </td>
+                    <td>
+                      <span class={statusPillClass(pack.state)}>{pack.state}</span>
+                    </td>
+                    <td dir="ltr">{pack.workflows.map((w) => `${w.workflow_id}@${w.workflow_version}`).join(", ") || "—"}</td>
+                    <td>
+                      <div class="action-group">
+                        {pack.state !== "active" && pack.state !== "retired" ? (
+                          <form method="post" action="/api/v1/admin/packs/activate">
+                            <input type="hidden" name="csrf_token" value={s.csrfToken} />
+                            <input type="hidden" name="pack_version" value={pack.pack_version} />
+                            <button class="btn primary small" type="submit">
+                              {tr("admin.action.activate")}
+                            </button>
+                          </form>
+                        ) : null}
+                        {pack.state !== "active" && pack.state !== "retired" ? (
+                          <form method="post" action="/api/v1/admin/packs/retire">
+                            <input type="hidden" name="csrf_token" value={s.csrfToken} />
+                            <input type="hidden" name="pack_version" value={pack.pack_version} />
+                            <button class="btn danger small" type="submit">
+                              {tr("admin.action.retire")}
+                            </button>
+                          </form>
+                        ) : null}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      <section class="panel">
+        <h2>{tr("admin.section.accounts")}</h2>
+        {props.accounts.length === 0 ? (
+          <p class="muted-text">{tr("admin.accounts.none")}</p>
+        ) : (
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>{tr("admin.col.email")}</th>
+                  <th>{tr("admin.col.tier")}</th>
+                  <th>{tr("admin.col.ai")}</th>
+                  <th>{tr("admin.col.created")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {props.accounts.map((acc) => (
+                  <tr>
+                    <td dir="ltr">{acc.email}</td>
+                    <td>
+                      <span class="pill">{tierLabel(props.locale, acc.seat_tier)}</span>
+                    </td>
+                    <td>{acc.tamma_ai_enabled ? tr("account.ai.on") : tr("account.ai.off")}</td>
+                    <td>{fmtDate(props.locale, acc.created_at)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      <section class="panel">
+        <h2>{tr("admin.section.devices")}</h2>
+        {props.devices.length === 0 ? (
+          <p class="muted-text">{tr("admin.devices.none")}</p>
+        ) : (
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>{tr("admin.col.device")}</th>
+                  <th>{tr("admin.col.email")}</th>
+                  <th>{tr("admin.col.lastSeen")}</th>
+                  <th>{tr("admin.col.actions")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {props.devices.map((d) => (
+                  <tr>
+                    <td>
+                      <strong>{d.label ?? tr("device.unnamed")}</strong>
+                      <div>
+                        <code dir="ltr">{d.device_id}</code>
+                      </div>
+                    </td>
+                    <td dir="ltr">{d.email}</td>
+                    <td>{fmtDate(props.locale, d.last_seen_at ?? d.created_at)}</td>
+                    <td>
+                      <form method="post" action={`/api/v1/admin/devices/${encodeURIComponent(d.device_id)}/revoke`} data-confirm>
+                        <input type="hidden" name="csrf_token" value={s.csrfToken} />
+                        <input type="hidden" name="account_id" value={d.account_id} />
+                        <button class="btn danger small" type="submit">
+                          {tr("admin.action.revoke")}
+                        </button>
+                      </form>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
     </Layout>
   );

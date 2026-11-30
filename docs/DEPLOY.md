@@ -38,8 +38,9 @@ Set each one with `pnpm wrangler secret put <NAME>` (you'll be prompted for the 
 | `STRIPE_WEBHOOK_SECRET` | for billing | Signing secret of the webhook endpoint (`whsec_…`). |
 | `STRIPE_PRICE_PRO` | for billing | Recurring Price id for **Tamma AI Pro**. |
 | `STRIPE_PRICE_TEAM` | for billing | Recurring Price id for **Tamma AI Team**. |
-| `TAMMA_BRAIN_URL` | optional | Base URL of tamma-brain (returned to desktops as `brain_url`, and used to send device revocations). |
-| `TAMMA_BRAIN_ADMIN_TOKEN` | optional | tamma-brain admin bearer, used to tombstone revoked devices (`POST /v1/devices/revoke`). |
+| `TAMMA_BRAIN_URL` | optional | Base URL of tamma-brain (returned to desktops as `brain_url`, used for device revocations and `/admin` Brainalytics). |
+| `TAMMA_BRAIN_ADMIN_TOKEN` | optional | tamma-brain admin bearer, used for device tombstoning and `/admin` Brainalytics endpoints. |
+| `ADMIN_EMAILS` | optional | Comma-separated allowlist of admin emails for the `/admin` Brainalytics console. Fail-closed when unset or empty. |
 
 Plain (non-secret) vars live in `wrangler.jsonc → vars`: `ENVIRONMENT`,
 `SEAT_ISSUER` (default `tamma-desktop-id`), `SEAT_JWT_TTL_SECONDS` (60–3600,
