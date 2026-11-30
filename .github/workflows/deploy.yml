@@ -69,14 +69,53 @@ jobs:
           pnpm typecheck
           pnpm test
 
-      - name: Apply D1 migrations and deploy Worker
+      - name: Resolve D1 database, migrate & deploy Worker
         if: steps.creds.outputs.ready == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          DEPLOY_ENV: ${{ inputs.environment || 'production' }}
+          CUSTOM_DOMAIN: ${{ vars.CUSTOM_DOMAIN || 'desktop.tamma.dev' }}
+          PUBLIC_ORIGIN_VAR: ${{ vars.PUBLIC_ORIGIN || 'https://desktop.tamma.dev' }}
         run: |
           set -euo pipefail
-          pnpm exec wrangler d1 migrations apply DB --remote
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const fs = require("node:fs");
+
+            const dbName = "tamma-desktop-web";
+            const listRaw = execFileSync("pnpm", ["exec", "wrangler", "d1", "list", "--json"], { encoding: "utf8" });
+            let dbs = JSON.parse(listRaw);
+            let db = dbs.find((d) => d.name === dbName);
+            if (!db) {
+              console.log(`D1 database "${dbName}" not found; creating it...`);
+              execFileSync("pnpm", ["exec", "wrangler", "d1", "create", dbName], { stdio: "inherit" });
+              dbs = JSON.parse(execFileSync("pnpm", ["exec", "wrangler", "d1", "list", "--json"], { encoding: "utf8" }));
+              db = dbs.find((d) => d.name === dbName);
+            }
+            if (!db || !db.uuid) throw new Error(`Unable to resolve D1 uuid for ${dbName}`);
+            console.log(`Resolved D1 database "${dbName}" (${db.uuid})`);
+
+            let cfg = fs.readFileSync("wrangler.jsonc", "utf8");
+            cfg = cfg.replace("00000000-0000-0000-0000-000000000000", db.uuid);
+
+            const customDomain = (process.env.CUSTOM_DOMAIN || "").trim();
+            const publicOrigin = (process.env.PUBLIC_ORIGIN_VAR || "").trim();
+            if (process.env.DEPLOY_ENV === "production" && customDomain) {
+              cfg = cfg.replace(
+                "\"workers_dev\": true,",
+                `"workers_dev": true,\n  "routes": [{ "pattern": ${JSON.stringify(customDomain)}, "custom_domain": true }],`,
+              );
+            }
+            if (process.env.DEPLOY_ENV === "production" && publicOrigin) {
+              cfg = cfg.replace(
+                "\"TAMMA_SAAS_URL\": \"https://github.com/Tam-ma/tamma\"",
+                `"TAMMA_SAAS_URL": "https://tamma.dev",\n    "PUBLIC_ORIGIN": ${JSON.stringify(publicOrigin)}`,
+              );
+            }
+            fs.writeFileSync("wrangler.jsonc", cfg);
+          '
+          pnpm exec wrangler d1 migrations apply DB --remote --force
           pnpm exec wrangler deploy
 
       - name: Sync configured Worker secrets
