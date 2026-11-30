@@ -13,6 +13,8 @@ export interface PageProps {
   saasUrl: string;
   /** True only when Stripe keys and a price are configured. */
   billingEnabled?: boolean;
+  /** Beta program running: signed-in accounts get Tamma AI at no cost. */
+  betaOn?: boolean;
 }
 
 function langHref(path: string, locale: Locale): string {

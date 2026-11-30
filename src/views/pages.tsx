@@ -174,6 +174,7 @@ export function PricingPage(props: PageProps) {
       <section class="hero compact">
         <h1>{tr("pricing.title")}</h1>
         <p class="lead">{tr("pricing.lead")}</p>
+        {props.betaOn ? <p class="notice">{tr("beta.pricing")}</p> : null}
       </section>
       <div class="grid two">
         <PlanCard {...props} plan="free" price={tr("plan.free.price")} features={["plan.free.f1", "plan.free.f2", "plan.free.f3"]} />
@@ -193,6 +194,7 @@ export function LoginPage(props: PageProps & { next: string; sent: boolean; gith
       <section class="panel narrow">
         <h1>{tr("login.title")}</h1>
         <p class="lead">{tr("login.lead")}</p>
+        {props.betaOn ? <p class="notice">{tr("beta.login")}</p> : null}
         {props.sent ? (
           <p class="notice" role="status">
             {tr("login.sent")}
@@ -343,7 +345,7 @@ export function AccountPage(props: PageProps & { devices: DeviceRow[] }) {
           <dt>{tr("account.plan")}</dt>
           <dd data-tier={s.seatTier}>{tierLabel(props.locale, s.seatTier)}</dd>
           <dt>{tr("account.ai")}</dt>
-          <dd>{s.tammaAiEnabled ? tr("account.ai.on") : props.billingEnabled ? tr("account.ai.off") : tr("plan.comingSoon")}</dd>
+          <dd>{s.tammaAiEnabled ? tr("account.ai.on") : props.betaOn && s.seatTier === "free" ? tr("beta.account") : props.billingEnabled ? tr("account.ai.off") : tr("plan.comingSoon")}</dd>
           {s.subscriptionStatus ? (
             <>
               <dt>{tr("account.status")}</dt>

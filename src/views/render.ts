@@ -1,5 +1,6 @@
 import type { Ctx } from "../context";
 import { isAdminSession } from "../lib/admin";
+import { isBetaOn } from "../lib/beta";
 import type { PageProps } from "./layout";
 
 export const DEFAULT_SAAS_URL = "https://tamma.dev/#notify";
@@ -13,6 +14,7 @@ export function pageProps(c: Ctx): PageProps {
     path: new URL(c.req.url).pathname,
     fullPath: new URL(c.req.url).pathname + new URL(c.req.url).search,
     saasUrl: c.env.TAMMA_SAAS_URL || DEFAULT_SAAS_URL,
+    betaOn: isBetaOn(c.env),
     billingEnabled: Boolean(c.env.STRIPE_SECRET_KEY && c.env.STRIPE_PRICE_PRO),
   };
 }
