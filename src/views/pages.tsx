@@ -139,7 +139,9 @@ function PlanCard(props: PageProps & { plan: "free" | "pro" | "team"; features: 
       </ul>
       {current ? (
         <p class="badge">{tr("plan.current")}</p>
-      ) : props.plan === "free" ? null : s ? (
+      ) : props.plan === "free" ? null : !props.billingEnabled ? (
+        <p class="badge">{tr("plan.comingSoon")}</p>
+      ) : s ? (
         s.seatTier !== "free" && s.stripeCustomerId ? (
           <form method="post" action="/api/v1/billing/portal">
             <input type="hidden" name="csrf_token" value={s.csrfToken} />

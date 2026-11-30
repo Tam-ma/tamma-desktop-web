@@ -11,6 +11,8 @@ export interface PageProps {
   path: string;
   fullPath: string;
   saasUrl: string;
+  /** True only when Stripe keys and a price are configured. */
+  billingEnabled?: boolean;
 }
 
 function langHref(path: string, locale: Locale): string {

@@ -13,6 +13,7 @@ export function pageProps(c: Ctx): PageProps {
     path: new URL(c.req.url).pathname,
     fullPath: new URL(c.req.url).pathname + new URL(c.req.url).search,
     saasUrl: c.env.TAMMA_SAAS_URL || DEFAULT_SAAS_URL,
+    billingEnabled: Boolean(c.env.STRIPE_SECRET_KEY && c.env.STRIPE_PRICE_PRO),
   };
 }
 
