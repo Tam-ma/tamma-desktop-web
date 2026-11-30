@@ -177,7 +177,7 @@ export function PricingPage(props: PageProps) {
       </section>
       <div class="grid two">
         <PlanCard {...props} plan="free" price={tr("plan.free.price")} features={["plan.free.f1", "plan.free.f2", "plan.free.f3"]} />
-        <PlanCard {...props} plan="pro" features={["plan.pro.f1", "plan.pro.f2", "plan.pro.f3"]} />
+        <PlanCard {...props} plan="pro" price={props.billingEnabled ? undefined : tr("plan.comingSoon")} features={["plan.pro.f1", "plan.pro.f2", "plan.pro.f3"]} />
       </div>
     </Layout>
   );
@@ -343,7 +343,7 @@ export function AccountPage(props: PageProps & { devices: DeviceRow[] }) {
           <dt>{tr("account.plan")}</dt>
           <dd data-tier={s.seatTier}>{tierLabel(props.locale, s.seatTier)}</dd>
           <dt>{tr("account.ai")}</dt>
-          <dd>{s.tammaAiEnabled ? tr("account.ai.on") : tr("account.ai.off")}</dd>
+          <dd>{s.tammaAiEnabled ? tr("account.ai.on") : props.billingEnabled ? tr("account.ai.off") : tr("plan.comingSoon")}</dd>
           {s.subscriptionStatus ? (
             <>
               <dt>{tr("account.status")}</dt>
@@ -362,7 +362,7 @@ export function AccountPage(props: PageProps & { devices: DeviceRow[] }) {
               </button>
             </form>
           ) : null}
-          {s.seatTier === "free" ? (
+          {s.seatTier === "free" && props.billingEnabled ? (
             <a class="btn primary" href="/pricing">
               {tr("account.upgrade")}
             </a>
