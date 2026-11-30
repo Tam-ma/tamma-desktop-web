@@ -109,8 +109,8 @@ jobs:
             }
             if (process.env.DEPLOY_ENV === "production" && publicOrigin) {
               cfg = cfg.replace(
-                "\"TAMMA_SAAS_URL\": \"https://github.com/Tam-ma/tamma\"",
-                `"TAMMA_SAAS_URL": "https://tamma.dev",\n    "PUBLIC_ORIGIN": ${JSON.stringify(publicOrigin)}`,
+                "\"TAMMA_SAAS_URL\": \"https://tamma.dev/#notify\"",
+                `"TAMMA_SAAS_URL": "https://tamma.dev/#notify",\n    "PUBLIC_ORIGIN": ${JSON.stringify(publicOrigin)}`,
               );
             }
             fs.writeFileSync("wrangler.jsonc", cfg);
