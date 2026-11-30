@@ -38,5 +38,7 @@
     "TAMMA_SAAS_URL": "https://github.com/Tam-ma/tamma"
     // PUBLIC_ORIGIN: set to your canonical origin (e.g. "https://desktop.example.com")
     // once a custom domain is attached; defaults to the request origin.
+    // ADMIN_EMAILS: set via `wrangler secret put ADMIN_EMAILS` (comma-separated
+    // allowlist for `/admin` Brainalytics; fail-closed when unset).
   }
 }

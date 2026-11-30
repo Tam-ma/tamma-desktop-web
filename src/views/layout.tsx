@@ -7,6 +7,7 @@ export interface PageProps {
   locale: Locale;
   theme: "light" | "dark" | "system";
   session: SessionUser | null;
+  isAdmin?: boolean;
   path: string;
   fullPath: string;
   saasUrl: string;
@@ -55,6 +56,11 @@ export function Layout(props: PageProps & { title: string; children: Child }) {
                 {tr("nav.login")}
               </a>
             )}
+            {props.isAdmin ? (
+              <a href="/admin" aria-current={path === "/admin" ? "page" : undefined}>
+                {tr("nav.admin")}
+              </a>
+            ) : null}
             <a class="chip" href={langHref(props.fullPath, locale)} hreflang={locale === "ar" ? "en" : "ar"} aria-label={tr("toggle.lang.label")} data-lang-toggle>
               {tr("toggle.lang")}
             </a>

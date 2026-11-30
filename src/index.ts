@@ -3,6 +3,7 @@ import { getCookie, setCookie } from "hono/cookie";
 import type { AppEnv, Deps } from "./context";
 import type { Env } from "./env";
 import { loadSession } from "./lib/session";
+import { adminApiRoutes, adminPageRoutes } from "./routes/admin";
 import { meRoutes, wellKnownRoutes } from "./routes/api";
 import { authRoutes } from "./routes/auth";
 import { billingRoutes } from "./routes/billing";
@@ -62,6 +63,8 @@ export function createApp(overrides: Partial<Deps> = {}) {
   app.route("/api/v1", meRoutes);
   app.route("/api/v1", deviceRoutes);
   app.route("/api/v1/billing", billingRoutes);
+  app.route("/api/v1/admin", adminApiRoutes);
+  app.route("/", adminPageRoutes);
   app.route("/", pageRoutes);
 
   app.notFound((c) => {
