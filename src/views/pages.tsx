@@ -178,7 +178,7 @@ export function PricingPage(props: PageProps) {
       </section>
       <div class="grid two">
         <PlanCard {...props} plan="free" price={tr("plan.free.price")} features={["plan.free.f1", "plan.free.f2", "plan.free.f3"]} />
-        <PlanCard {...props} plan="pro" price={props.billingEnabled ? undefined : tr("plan.comingSoon")} features={["plan.pro.f1", "plan.pro.f2", "plan.pro.f3"]} />
+        <PlanCard {...props} plan="pro" price={props.billingEnabled ? undefined : tr("plan.comingSoon")} features={["plan.pro.f1", "plan.pro.f2"]} />
       </div>
     </Layout>
   );
