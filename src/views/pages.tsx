@@ -68,7 +68,27 @@ export function HomePage(props: PageProps & { downloadBase: string }) {
             width="1280"
             height="800"
           >
-            <source src="/media/tamma-desktop-ad.mp4" type="video/mp4" />
+            <source src="/media/tamma-desktop-demo.mp4" type="video/mp4" />
+          </video>
+        </div>
+      </section>
+
+      <section class="media-section" aria-labelledby="demo-ai-heading">
+        <div class="section-head">
+          <h2 id="demo-ai-heading">{tr("home.demoAi.title")}</h2>
+          <p class="muted-text">{tr("home.demoAi.lead")}</p>
+        </div>
+        <div class="media-frame">
+          <video
+            class="demo-video"
+            controls
+            playsinline
+            preload="metadata"
+            poster="/media/tamma-ai-poster.png"
+            width="1280"
+            height="800"
+          >
+            <source src="/media/tamma-ai-demo.mp4" type="video/mp4" />
           </video>
         </div>
       </section>
@@ -81,9 +101,9 @@ export function HomePage(props: PageProps & { downloadBase: string }) {
               ["/media/desktop-workspace-dark.png", "home.shot.workspaceDark.title", "home.shot.workspaceDark.desc"],
               ["/media/desktop-limits-failover.png", "home.shot.limits.title", "home.shot.limits.desc"],
               ["/media/desktop-usage-analytics.png", "home.shot.usage.title", "home.shot.usage.desc"],
-              ["/media/desktop-tamma-ai.png", "home.shot.tammaAi.title", "home.shot.tammaAi.desc"],
               ["/media/desktop-tasks-board.png", "home.shot.tasks.title", "home.shot.tasks.desc"],
-              ["/media/desktop-workspace-light.png", "home.shot.workspaceLight.title", "home.shot.workspaceLight.desc"],
+              ["/media/desktop-orc-thread.png", "home.shot.orcThread.title", "home.shot.orcThread.desc"],
+              ["/media/desktop-tamma-ai.png", "home.shot.tammaAi.title", "home.shot.tammaAi.desc"],
             ] as const
           ).map(([src, titleKey, descKey]) => (
             <figure class="card shot">

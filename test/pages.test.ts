@@ -11,14 +11,16 @@ describe("website & portal pages", () => {
     expect(html).toContain('<html lang="en" dir="ltr"');
     for (const p of ["macos-arm64", "macos-x64", "windows-x64", "linux-x64"]) expect(html).toContain(`data-platform="${p}"`);
     expect(html).toContain("Basic Local Orchestrator");
-    expect(html).toContain("$0");
     expect(html).toContain("Tamma AI");
     expect(html).toContain('href="https://saas.example"');
     expect(html).toContain("separate product");
-    expect(html).toContain('/media/tamma-desktop-ad.mp4');
+    expect(html).toContain('/media/tamma-desktop-demo.mp4');
+    expect(html).toContain('/media/tamma-ai-demo.mp4');
     expect(html).toContain('/media/tamma-desktop-poster.png');
     expect(html).toContain('/media/desktop-workspace-dark.png');
+    expect(html).toContain('/media/desktop-orc-thread.png');
     expect(html).toContain('scripts/install.sh');
+    expect(html).not.toContain("$0");
   });
 
   it("redirects /download?platform=... to canonical GitHub release assets", async () => {
@@ -44,7 +46,7 @@ describe("website & portal pages", () => {
     const res = await h.request("/pricing?lang=ar");
     const html = await res.text();
     expect(html).toContain('<html lang="ar" dir="rtl"');
-    expect(html).toContain("الأسعار");
+    expect(html).toContain("الخطط");
     expect(html).toContain("Tamma AI Pro");
     expect(res.headers.getSetCookie().some((c) => c.startsWith("tdw_lang=ar"))).toBe(true);
     const again = await h.request("/login", { headers: { cookie: "tdw_lang=ar" } });
