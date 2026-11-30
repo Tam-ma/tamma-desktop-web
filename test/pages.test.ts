@@ -10,7 +10,8 @@ describe("website & portal pages", () => {
     expect(html.startsWith("<!doctype html>")).toBe(true);
     expect(html).toContain('<html lang="en" dir="ltr"');
     for (const p of ["macos-arm64", "macos-x64", "windows-x64", "linux-x64"]) expect(html).toContain(`data-platform="${p}"`);
-    expect(html).toContain("What Tamma Desktop does today");
+    expect(html).toContain("What the early preview does today");
+    expect(html).toContain("doesn't yet let agents change code");
     expect(html).toContain("Tamma AI");
     expect(html).toContain('href="https://saas.example"');
     expect(html).toContain("separate product");
