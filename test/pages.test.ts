@@ -10,15 +10,17 @@ describe("website & portal pages", () => {
     expect(html.startsWith("<!doctype html>")).toBe(true);
     expect(html).toContain('<html lang="en" dir="ltr"');
     for (const p of ["macos-arm64", "macos-x64", "windows-x64", "linux-x64"]) expect(html).toContain(`data-platform="${p}"`);
-    expect(html).toContain("Basic Local Orchestrator");
+    expect(html).toContain("What Tamma Desktop does today");
     expect(html).toContain("Tamma AI");
     expect(html).toContain('href="https://saas.example"');
     expect(html).toContain("separate product");
-    expect(html).toContain('/media/tamma-desktop-demo.mp4');
-    expect(html).toContain('/media/tamma-ai-demo.mp4');
-    expect(html).toContain('/media/tamma-desktop-poster.png');
-    expect(html).toContain('/media/desktop-workspace-dark.png');
-    expect(html).toContain('/media/desktop-orc-thread.png');
+    expect(html).toContain("Tamma SaaS: coming soon");
+    expect(html).toContain("never receives your code, diffs, or AI outputs");
+    // Old demo-data media and claims we must not make.
+    expect(html).not.toContain("/media/");
+    for (const banned of ["failover", "Pool ", "orc tokens", "code stays on your machine", "Shared team context", "switch-back"]) {
+      expect(html).not.toContain(banned);
+    }
     expect(html).toContain('scripts/install.sh');
     expect(html).not.toContain("$0");
   });

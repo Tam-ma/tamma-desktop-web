@@ -2,7 +2,7 @@ import type { Ctx } from "../context";
 import { isAdminSession } from "../lib/admin";
 import type { PageProps } from "./layout";
 
-export const DEFAULT_SAAS_URL = "https://github.com/Tam-ma/tamma";
+export const DEFAULT_SAAS_URL = "https://tamma.dev/#notify";
 
 export function pageProps(c: Ctx): PageProps {
   return {

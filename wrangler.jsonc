@@ -35,7 +35,7 @@
     "SEAT_JWT_TTL_SECONDS": "900",
     "EMAIL_FROM": "Tamma Desktop <no-reply@example.com>",
     "DOWNLOAD_BASE_URL": "https://github.com/Tam-ma/tamma-desktop/releases/latest",
-    "TAMMA_SAAS_URL": "https://github.com/Tam-ma/tamma"
+    "TAMMA_SAAS_URL": "https://tamma.dev/#notify"
     // PUBLIC_ORIGIN: set to your canonical origin (e.g. "https://desktop.example.com")
     // once a custom domain is attached; defaults to the request origin.
     // ADMIN_EMAILS: set via `wrangler secret put ADMIN_EMAILS` (comma-separated

@@ -52,71 +52,51 @@ export function HomePage(props: PageProps & { downloadBase: string }) {
             {tr("home.download.linux")}
           </a>
         </div>
+        <p class="muted-text">{tr("home.unsigned")}</p>
       </section>
 
-      <section class="media-section" aria-labelledby="demo-heading">
-        <div class="section-head">
-          <h2 id="demo-heading">{tr("home.demo.title")}</h2>
-          <p class="muted-text">{tr("home.demo.lead")}</p>
-        </div>
-        <div class="media-frame">
-          <video
-            class="demo-video"
-            controls
-            playsinline
-            preload="metadata"
-            poster="/media/tamma-desktop-poster.png"
-            width="1280"
-            height="800"
-          >
-            <source src="/media/tamma-desktop-demo.mp4" type="video/mp4" />
-          </video>
-        </div>
-      </section>
-
-      <section class="media-section" aria-labelledby="demo-ai-heading">
-        <div class="section-head">
-          <h2 id="demo-ai-heading">{tr("home.demoAi.title")}</h2>
-          <p class="muted-text">{tr("home.demoAi.lead")}</p>
-        </div>
-        <div class="media-frame">
-          <video
-            class="demo-video"
-            controls
-            playsinline
-            preload="metadata"
-            poster="/media/tamma-ai-poster.png"
-            width="1280"
-            height="800"
-          >
-            <source src="/media/tamma-ai-demo.mp4" type="video/mp4" />
-          </video>
-        </div>
-      </section>
-
-      <section aria-labelledby="gallery-heading">
-        <h2 id="gallery-heading">{tr("home.gallery.title")}</h2>
-        <div class="grid two gallery">
+      <section aria-labelledby="features-heading">
+        <h2 id="features-heading">{tr("home.features.title")}</h2>
+        <p class="muted-text">{tr("home.features.lead")}</p>
+        <div class="grid three">
           {(
             [
-              ["/media/desktop-workspace-dark.png", "home.shot.workspaceDark.title", "home.shot.workspaceDark.desc"],
-              ["/media/desktop-limits-failover.png", "home.shot.limits.title", "home.shot.limits.desc"],
-              ["/media/desktop-usage-analytics.png", "home.shot.usage.title", "home.shot.usage.desc"],
-              ["/media/desktop-tasks-board.png", "home.shot.tasks.title", "home.shot.tasks.desc"],
-              ["/media/desktop-orc-thread.png", "home.shot.orcThread.title", "home.shot.orcThread.desc"],
-              ["/media/desktop-tamma-ai.png", "home.shot.tammaAi.title", "home.shot.tammaAi.desc"],
+              ["home.f.setup.title", ["home.f.setup.1", "home.f.setup.2", "home.f.setup.3"]],
+              ["home.f.agents.title", ["home.f.agents.1", "home.f.agents.2", "home.f.agents.3"]],
+              ["home.f.private.title", ["home.f.private.1", "home.f.private.2", "home.f.private.3"]],
             ] as const
-          ).map(([src, titleKey, descKey]) => (
-            <figure class="card shot">
-              <a class="shot-link" href={src} target="_blank" rel="noopener noreferrer">
-                <img src={src} alt={tr(titleKey)} loading="lazy" width="1280" height="800" />
-              </a>
-              <figcaption>
-                <h3>{tr(titleKey)}</h3>
-                <p class="muted-text">{tr(descKey)}</p>
-              </figcaption>
-            </figure>
+          ).map(([titleKey, items]) => (
+            <article class="card">
+              <h3>{tr(titleKey)}</h3>
+              <ul class="features">
+                {items.map((k) => (
+                  <li>{tr(k)}</li>
+                ))}
+              </ul>
+            </article>
           ))}
+        </div>
+      </section>
+
+      <section aria-labelledby="ai-heading">
+        <h2 id="ai-heading">{tr("home.ai.title")}</h2>
+        <p class="price">{tr("home.ai.price")}</p>
+        <p class="muted-text">{tr("home.ai.body")}</p>
+        <div class="grid two">
+          <article class="card accent">
+            <ul class="features">
+              {(["home.ai.p1", "home.ai.p2", "home.ai.p3", "home.ai.p4", "home.ai.p5"] as const).map((k) => (
+                <li>{tr(k)}</li>
+              ))}
+            </ul>
+          </article>
+          <article class="card">
+            <p>{tr("home.ai.privacy")}</p>
+            <p class="muted-text">{tr("home.ai.cli")}</p>
+            <a class="btn primary" href="/pricing">
+              {tr("home.cta.pricing")}
+            </a>
+          </article>
         </div>
       </section>
 
@@ -129,25 +109,6 @@ export function HomePage(props: PageProps & { downloadBase: string }) {
             {tr("home.install.docs")} ↗
           </a>
         </p>
-      </section>
-
-      <section aria-labelledby="compare">
-        <h2 id="compare">{tr("home.compare")}</h2>
-        <div class="grid two">
-          <article class="card">
-            <h3>{tr("home.free.title")}</h3>
-            <p class="price">{tr("home.free.price")}</p>
-            <p>{tr("home.free.body")}</p>
-          </article>
-          <article class="card accent">
-            <h3>{tr("home.ai.title")}</h3>
-            <p class="price">{tr("home.ai.price")}</p>
-            <p>{tr("home.ai.body")}</p>
-            <a class="btn primary" href="/pricing">
-              {tr("home.cta.pricing")}
-            </a>
-          </article>
-        </div>
       </section>
 
       <section class="card muted">
@@ -212,10 +173,9 @@ export function PricingPage(props: PageProps) {
         <h1>{tr("pricing.title")}</h1>
         <p class="lead">{tr("pricing.lead")}</p>
       </section>
-      <div class="grid three">
+      <div class="grid two">
         <PlanCard {...props} plan="free" price={tr("plan.free.price")} features={["plan.free.f1", "plan.free.f2", "plan.free.f3"]} />
         <PlanCard {...props} plan="pro" features={["plan.pro.f1", "plan.pro.f2", "plan.pro.f3"]} />
-        <PlanCard {...props} plan="team" features={["plan.team.f1", "plan.team.f2", "plan.team.f3"]} />
       </div>
     </Layout>
   );
