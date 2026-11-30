@@ -34,6 +34,8 @@ export interface Env {
   SEAT_JWT_TTL_SECONDS?: string;
   /** Sender address for magic-link email. */
   EMAIL_FROM?: string;
+  /** "on" = beta program: every signed-in account gets Tamma AI at no cost. */
+  BETA_PROGRAM?: string;
   /** Base URL for desktop downloads (GitHub releases page or CDN). */
   DOWNLOAD_BASE_URL?: string;
   /** Link to the separate Tamma SaaS product. */

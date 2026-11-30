@@ -44,6 +44,18 @@ describe("website & portal pages", () => {
     expect(fallback.headers.get("location")).toBe("https://github.com/Tam-ma/tamma-desktop/releases/latest");
   });
 
+  it("shows Coming soon instead of checkout when billing isn't configured", async () => {
+    const off = await createHarness({ STRIPE_SECRET_KEY: "", STRIPE_PRICE_PRO: "" });
+    const offHtml = await (await off.request("/pricing")).text();
+    expect(offHtml).toContain("Coming soon");
+    expect(offHtml).not.toContain("Sign in to upgrade");
+    expect(offHtml).not.toContain("/api/v1/billing/checkout");
+
+    const on = await createHarness({ STRIPE_SECRET_KEY: "sk_test_x", STRIPE_PRICE_PRO: "price_x" });
+    const onHtml = await (await on.request("/pricing")).text();
+    expect(onHtml).toContain("Sign in to upgrade");
+  });
+
   it("switches to Arabic RTL via ?lang=ar and remembers it in a cookie", async () => {
     const h = await createHarness();
     const res = await h.request("/pricing?lang=ar");

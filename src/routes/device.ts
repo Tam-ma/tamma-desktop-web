@@ -27,6 +27,7 @@ import {
   sanitizeLabel,
   USER_CODE_ALPHABET,
 } from "../lib/validate";
+import { isBetaOn } from "../lib/beta";
 
 export const DEVICE_CODE_TTL_SECONDS = 600;
 export const POLL_INTERVAL_SECONDS = 5;
@@ -94,6 +95,9 @@ async function liveEntitlement(c: Ctx, accountId: string): Promise<{ seatTier: S
     .bind(accountId)
     .first<{ seat_tier: string; tamma_ai_enabled: number }>();
   const seatTier: SeatTier = acct && isSeatTier(acct.seat_tier) ? acct.seat_tier : "free";
+  // Beta program: every signed-in account gets Tamma AI at no cost. The seat is
+  // minted as "pro" because the protocol never lets a "free" seat carry AI.
+  if (isBetaOn(c.env) && seatTier === "free") return { seatTier: "pro", tammaAiEnabled: true };
   return { seatTier, tammaAiEnabled: seatTier !== "free" && acct?.tamma_ai_enabled === 1 };
 }
 

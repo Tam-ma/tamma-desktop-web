@@ -198,3 +198,30 @@ describe("RFC 8628 device flow + seat JWT + refresh rotation (end to end)", () =
     expect((await h.postJson("/api/v1/device/approve", { user_code: "ABCD-EFGH" })).status).toBe(401);
   });
 });
+
+describe("beta program", () => {
+  const deviceId = "desk-beta.01:a";
+  async function approveFreeAccount(env: Record<string, string>) {
+    const h = await createHarness(env);
+    const jkt = await deviceKeyThumbprint();
+    const s = (await (await h.postJson("/api/v1/device/start", { device_id: deviceId, key_thumbprint: jkt, label: "Beta Mac" })).json()) as StartRes;
+    const { jar, csrf } = await h.login("beta@example.com");
+    await h.postJson("/api/v1/device/approve", { user_code: s.user_code }, { jar, csrf });
+    h.clock.now += 5000;
+    const res = await h.postJson("/api/v1/device/poll", { device_code: s.device_code, device_id: deviceId, key_thumbprint: jkt });
+    return (await res.json()) as { status: string; seat_tier: string; tamma_ai_enabled: boolean };
+  }
+
+  it("gives a free signed-in account Tamma AI while the beta is on", async () => {
+    const body = await approveFreeAccount({ BETA_PROGRAM: "on" });
+    expect(body.status).toBe("approved");
+    expect(body.tamma_ai_enabled).toBe(true);
+    expect(body.seat_tier).toBe("pro");
+  });
+
+  it("keeps free accounts without Tamma AI when the beta is off", async () => {
+    const body = await approveFreeAccount({ BETA_PROGRAM: "" });
+    expect(body.tamma_ai_enabled).toBe(false);
+    expect(body.seat_tier).toBe("free");
+  });
+});
