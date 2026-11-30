@@ -31,7 +31,7 @@ Set each one with `pnpm wrangler secret put <NAME>` (you'll be prompted for the 
 | --- | --- | --- |
 | `SEAT_SIGNING_KEYS_JSON` | yes | Ed25519 seat-JWT keyring (format below). |
 | `SESSION_SECRET` | yes | ≥32 random chars. HMAC pepper for session ids (`openssl rand -base64 48`). |
-| `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | for GitHub sign-in | GitHub OAuth App. Callback: `https://<origin>/auth/github/callback`. |
+| `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | for GitHub sign-in | GitHub OAuth App. Callback: `https://<origin>/auth/github/callback`. GitHub forbids secret names starting with `GITHUB_`, so store them in the `production` environment as `GH_OAUTH_CLIENT_ID` / `GH_OAUTH_CLIENT_SECRET`; the deploy maps them. |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | for Google sign-in | Google OAuth client (Web). Redirect URI: `https://<origin>/auth/google/callback`. Scopes: `openid email profile`. |
 | `RESEND_API_KEY` | for email sign-in | Resend API key. Without it, production hides email sign-in and the endpoint returns 503. |
 | `STRIPE_SECRET_KEY` | for billing | Stripe secret key (`sk_live_…` / `sk_test_…`) for the **Desktop** Stripe account/products. |
