@@ -151,9 +151,9 @@ async function loadBrainBundle(c: Ctx): Promise<BrainBundle> {
   return {
     configured: true,
     error: analyticsRes.ok ? null : firstErr,
-    analytics: analyticsRes.ok ? analyticsRes.data : null,
-    cells: cellsRes.ok ? cellsRes.data.cells : [],
-    packs: packsRes.ok ? packsRes.data.packs : [],
+    analytics: analyticsRes.ok ? (analyticsRes.data ?? null) : null,
+    cells: cellsRes.ok ? (cellsRes.data?.cells ?? []) : [],
+    packs: packsRes.ok ? (packsRes.data?.packs ?? []) : [],
   };
 }
 
@@ -162,7 +162,7 @@ function respondBrainMutation<T>(c: Ctx, form: boolean, okCode: string, res: Bra
     return form ? c.redirect(`/admin?ok=${okCode}`, 303) : c.json(res.data, 200);
   }
   if (form) return c.redirect(`/admin?err=${res.reason}`, 303);
-  if (res.reason === "unconfigured") return apiError(c, 503, "brain_unconfigured");
+  if (res.reason === "unconfigured" || res.reason === "misconfigured") return apiError(c, 503, "brain_unconfigured");
   if (res.reason === "unauthorized") return apiError(c, 502, "brain_unauthorized");
   if (res.reason === "unreachable") return apiError(c, 502, "brain_unreachable");
   return apiError(c, 502, "brain_error");
