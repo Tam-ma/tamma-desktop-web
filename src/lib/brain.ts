@@ -165,10 +165,16 @@ async function brainAdminRequest<T>(
     if (!res.ok) {
       return { ok: false, reason: "http_error", status: res.status };
     }
-    // A 2xx with an empty body (e.g. 204) is still a success.
+    // A 2xx is a success even with an empty or non-JSON body; callers that
+    // need data treat a missing body as empty.
     const text = await res.text();
-    const data = (text.trim() === "" ? undefined : JSON.parse(text)) as T;
-    return { ok: true, data };
+    let data: T | undefined;
+    try {
+      data = (text.trim() === "" ? undefined : JSON.parse(text)) as T;
+    } catch {
+      data = undefined;
+    }
+    return { ok: true, data: data as T };
   } catch {
     return { ok: false, reason: "unreachable" };
   }
@@ -205,7 +211,13 @@ export async function brainEraseSeat(
     tenant_id: target.tenantId,
     seat_id: target.seatId,
   });
-  if (res.ok || res.reason === "unconfigured") return "done";
+  if (res.ok) return "done";
+  if (res.reason === "unconfigured") {
+    // Without tamma-brain configured there is nothing to erase there. In
+    // production that would mean the secrets were removed: say so loudly.
+    if (env.ENVIRONMENT === "production") console.warn("tamma-brain is not configured; seat erase skipped");
+    return "done";
+  }
   console.error(`tamma-brain seat erase failed: ${res.reason}${res.status ? ` ${res.status}` : ""}`);
   return "retry";
 }
