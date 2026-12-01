@@ -29,11 +29,16 @@ export function shortThumbprint(jkt: string): string {
 
 // ---------------------------------------------------------------------------
 
-export function HomePage(props: PageProps & { downloadBase: string }) {
+export function HomePage(props: PageProps & { downloadBase: string; deleted?: boolean }) {
   const tr = (k: MessageKey) => t(props.locale, k);
   const dl = (asset: string) => `${props.downloadBase}${asset}`;
   return (
     <Layout {...props} title={tr("home.title")}>
+      {props.deleted ? (
+        <p class="notice ok" role="status">
+          {tr("home.deleted")}
+        </p>
+      ) : null}
       <section class="hero">
         <p class="kicker">{tr("home.kicker")}</p>
         <h1>{tr("home.title")}</h1>
@@ -332,7 +337,7 @@ export interface DeviceRow {
   created_at: number;
 }
 
-export function AccountPage(props: PageProps & { devices: DeviceRow[] }) {
+export function AccountPage(props: PageProps & { devices: DeviceRow[]; deleteError?: boolean }) {
   const tr = (k: MessageKey) => t(props.locale, k);
   const s = props.session!;
   return (
@@ -397,6 +402,34 @@ export function AccountPage(props: PageProps & { devices: DeviceRow[] }) {
             ))}
           </ul>
         )}
+      </section>
+
+      <section class="panel" id="your-data">
+        <h2>{tr("account.data")}</h2>
+        <p class="muted-text">{tr("account.data.lead")}</p>
+        <div class="row">
+          <a class="btn" href="/api/v1/account/export" download>
+            {tr("account.export")}
+          </a>
+          <a class="btn" href="https://tamma.dev/privacy" rel="noopener">
+            {tr("footer.privacy")}
+          </a>
+        </div>
+        <h3>{tr("account.delete")}</h3>
+        <p class="muted-text">{tr("account.delete.lead")}</p>
+        {props.deleteError ? (
+          <p class="notice warn" role="alert">
+            {tr("account.delete.mismatch")}
+          </p>
+        ) : null}
+        <form method="post" action="/api/v1/account/delete" class="stack" data-confirm>
+          <input type="hidden" name="csrf_token" value={s.csrfToken} />
+          <label for="confirm_email">{tr("account.delete.confirm")}</label>
+          <input id="confirm_email" name="confirm_email" type="email" required autocomplete="off" dir="ltr" />
+          <button class="btn danger" type="submit">
+            {tr("account.delete.button")}
+          </button>
+        </form>
       </section>
     </Layout>
   );

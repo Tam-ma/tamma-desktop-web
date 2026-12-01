@@ -1,0 +1,217 @@
+/**
+ * Self-service data export and account deletion (GDPR Art. 15/17/20,
+ * CCPA right to know / delete).
+ *
+ * Deletion is immediate in D1: deleting the `users` row cascades to the
+ * account, OAuth identities, sessions, device-flow requests and devices.
+ * Magic-link rows (keyed by email, no foreign key) are deleted explicitly.
+ * Work on other systems is queued in `erasure_jobs` (opaque ids only) and
+ * retried by the hourly cron until it succeeds:
+ *   - tamma-brain: revoke every device, then erase the seat (gateway device
+ *     keys + the Tamma AI Lite Durable Object);
+ *   - Stripe: delete the customer (cancels its subscriptions).
+ */
+import { waitUntil, type Ctx, type SessionUser } from "../context";
+import type { Env } from "../env";
+import { brainEraseSeat, notifyBrainRevoke } from "./brain";
+import { randomId } from "./crypto";
+import { StripeError, stripeDelete } from "./stripe";
+
+/** Give up retrying (and log loudly) after this many hourly attempts (~7 days). */
+export const MAX_ERASURE_ATTEMPTS = 168;
+
+export interface AccountExport {
+  format: "tamma-desktop-account-export";
+  version: 1;
+  exported_at: string;
+  user: { id: string; email: string; email_verified_at: string | null; display_name: string | null; avatar_url: string | null; created_at: string; updated_at: string };
+  sign_in_identities: Array<{ provider: string; provider_user_id: string; email: string | null; created_at: string }>;
+  account: {
+    id: string;
+    seat_tier: string;
+    tamma_ai_enabled: boolean;
+    stripe_customer_id: string | null;
+    subscription_status: string | null;
+    current_period_end: string | null;
+    created_at: string;
+  };
+  devices: Array<{ device_id: string; label: string | null; key_thumbprint: string; last_seen_at: string | null; created_at: string; revoked_at: string | null }>;
+  active_sessions: number;
+  notes: string[];
+}
+
+const iso = (ms: number | null | undefined): string | null => (typeof ms === "number" ? new Date(ms).toISOString() : null);
+
+/** Everything this service holds about the signed-in person, as JSON. Never includes hashes, tokens or secrets. */
+export async function buildAccountExport(c: Ctx, s: SessionUser): Promise<AccountExport> {
+  const db = c.env.DB;
+  const user = await db
+    .prepare("SELECT id, email, email_verified_at, display_name, avatar_url, created_at, updated_at FROM users WHERE id = ?")
+    .bind(s.userId)
+    .first<{ id: string; email: string; email_verified_at: number | null; display_name: string | null; avatar_url: string | null; created_at: number; updated_at: number }>();
+  const account = await db
+    .prepare(
+      "SELECT id, seat_tier, tamma_ai_enabled, stripe_customer_id, subscription_status, current_period_end, created_at FROM accounts WHERE id = ?",
+    )
+    .bind(s.accountId)
+    .first<{ id: string; seat_tier: string; tamma_ai_enabled: number; stripe_customer_id: string | null; subscription_status: string | null; current_period_end: number | null; created_at: number }>();
+  const { results: identities } = await db
+    .prepare("SELECT provider, provider_user_id, email, created_at FROM oauth_identities WHERE user_id = ? ORDER BY created_at")
+    .bind(s.userId)
+    .all<{ provider: string; provider_user_id: string; email: string | null; created_at: number }>();
+  const { results: devices } = await db
+    .prepare(
+      "SELECT device_id, label, key_thumbprint, last_seen_at, created_at, revoked_at FROM desktop_devices WHERE user_id = ? ORDER BY created_at",
+    )
+    .bind(s.userId)
+    .all<{ device_id: string; label: string | null; key_thumbprint: string; last_seen_at: number | null; created_at: number; revoked_at: number | null }>();
+  const sessions = await db
+    .prepare("SELECT COUNT(*) AS n FROM sessions WHERE user_id = ? AND expires_at > ?")
+    .bind(s.userId, c.var.deps.now())
+    .first<{ n: number }>();
+
+  return {
+    format: "tamma-desktop-account-export",
+    version: 1,
+    exported_at: new Date(c.var.deps.now()).toISOString(),
+    user: {
+      id: s.userId,
+      email: user?.email ?? s.email,
+      email_verified_at: iso(user?.email_verified_at),
+      display_name: user?.display_name ?? null,
+      avatar_url: user?.avatar_url ?? null,
+      created_at: iso(user?.created_at) ?? "",
+      updated_at: iso(user?.updated_at) ?? "",
+    },
+    sign_in_identities: identities.map((i) => ({ ...i, created_at: iso(i.created_at) ?? "" })),
+    account: {
+      id: s.accountId,
+      seat_tier: account?.seat_tier ?? s.seatTier,
+      tamma_ai_enabled: (account?.tamma_ai_enabled ?? 0) === 1,
+      stripe_customer_id: account?.stripe_customer_id ?? null,
+      subscription_status: account?.subscription_status ?? null,
+      current_period_end: iso(account?.current_period_end),
+      created_at: iso(account?.created_at) ?? "",
+    },
+    devices: devices.map((d) => ({
+      device_id: d.device_id,
+      label: d.label,
+      key_thumbprint: d.key_thumbprint,
+      last_seen_at: iso(d.last_seen_at),
+      created_at: iso(d.created_at) ?? "",
+      revoked_at: iso(d.revoked_at),
+    })),
+    active_sessions: sessions?.n ?? 0,
+    notes: [
+      "Payment details are held by Stripe, not by Tamma. Use 'Manage billing' to see invoices.",
+      "Tamma AI only receives run metadata from Tamma Desktop (never code), keeps it for at most 48 hours, and is cleared when the account is deleted. It is not stored here.",
+      "Privacy policy: https://tamma.dev/privacy",
+    ],
+  };
+}
+
+/**
+ * Delete the signed-in person's account now. D1 data is gone when this
+ * returns; tamma-brain and Stripe clean-up is queued and attempted at once.
+ */
+export async function deleteAccount(c: Ctx, s: SessionUser): Promise<void> {
+  const db = c.env.DB;
+  const now = c.var.deps.now();
+  const { results: devices } = await db
+    .prepare("SELECT device_id FROM desktop_devices WHERE user_id = ?")
+    .bind(s.userId)
+    .all<{ device_id: string }>();
+  const account = await db
+    .prepare("SELECT stripe_customer_id FROM accounts WHERE id = ?")
+    .bind(s.accountId)
+    .first<{ stripe_customer_id: string | null }>();
+  const jobId = randomId("erase");
+  const userEmail = await db.prepare("SELECT email FROM users WHERE id = ?").bind(s.userId).first<{ email: string }>();
+
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO erasure_jobs (id, tenant_id, seat_id, device_ids, stripe_customer_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(jobId, s.accountId, s.userId, JSON.stringify(devices.map((d) => d.device_id)), account?.stripe_customer_id ?? null, now, now),
+    db.prepare("DELETE FROM magic_links WHERE email = ?").bind(userEmail?.email ?? s.email),
+    // The account row references the user (owner_user_id ON DELETE CASCADE);
+    // deleting the user removes accounts, identities, sessions, devices and
+    // device-flow requests in one statement.
+    db.prepare("DELETE FROM users WHERE id = ?").bind(s.userId),
+  ]);
+
+  // Best effort right away; the cron retries anything left.
+  await waitUntil(c, runErasureJob(c.env, c.var.deps.fetch, jobId, now));
+}
+
+interface ErasureJobRow {
+  id: string;
+  tenant_id: string;
+  seat_id: string;
+  device_ids: string;
+  stripe_customer_id: string | null;
+  brain_done: number;
+  stripe_done: number;
+  attempts: number;
+}
+
+/** Run one queued erasure job. Deletes the row once every step has succeeded. */
+export async function runErasureJob(env: Env, fetchImpl: typeof fetch, jobId: string, now: number): Promise<boolean> {
+  const job = await env.DB.prepare("SELECT * FROM erasure_jobs WHERE id = ?").bind(jobId).first<ErasureJobRow>();
+  if (!job) return true;
+  let brainDone = job.brain_done === 1;
+  let stripeDone = job.stripe_done === 1;
+  const errors: string[] = [];
+
+  if (!brainDone) {
+    let deviceIds: string[] = [];
+    try {
+      deviceIds = JSON.parse(job.device_ids) as string[];
+    } catch {
+      deviceIds = [];
+    }
+    for (const deviceId of deviceIds) {
+      await notifyBrainRevoke(env, fetchImpl, { tenantId: job.tenant_id, seatId: job.seat_id, deviceId });
+    }
+    brainDone = (await brainEraseSeat(env, fetchImpl, { tenantId: job.tenant_id, seatId: job.seat_id })) === "done";
+    if (!brainDone) errors.push("brain");
+  }
+
+  if (!stripeDone) {
+    if (!job.stripe_customer_id) {
+      stripeDone = true;
+    } else if (!env.STRIPE_SECRET_KEY) {
+      errors.push("stripe_unconfigured");
+    } else {
+      try {
+        await stripeDelete(fetchImpl, env.STRIPE_SECRET_KEY, `/v1/customers/${encodeURIComponent(job.stripe_customer_id)}`);
+        stripeDone = true;
+      } catch (e) {
+        errors.push(e instanceof StripeError ? `stripe_${e.status}` : "stripe");
+      }
+    }
+  }
+
+  if (brainDone && stripeDone) {
+    await env.DB.prepare("DELETE FROM erasure_jobs WHERE id = ?").bind(job.id).run();
+    return true;
+  }
+  const attempts = job.attempts + 1;
+  await env.DB.prepare(
+    "UPDATE erasure_jobs SET brain_done = ?, stripe_done = ?, attempts = ?, last_error = ?, updated_at = ? WHERE id = ?",
+  )
+    .bind(brainDone ? 1 : 0, stripeDone ? 1 : 0, attempts, errors.join(","), now, job.id)
+    .run();
+  if (attempts >= MAX_ERASURE_ATTEMPTS) {
+    console.error(`ERASURE.JOB.STUCK job=${job.id} attempts=${attempts} errors=${errors.join(",")} — needs an operator`);
+  }
+  return false;
+}
+
+/** Hourly: retry every pending erasure job. */
+export async function processErasureJobs(env: Env, fetchImpl: typeof fetch, now: number): Promise<void> {
+  const { results } = await env.DB.prepare("SELECT id FROM erasure_jobs ORDER BY created_at LIMIT 100").all<{ id: string }>();
+  for (const r of results) await runErasureJob(env, fetchImpl, r.id, now);
+}

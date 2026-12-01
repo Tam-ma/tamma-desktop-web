@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { getCookie, setCookie } from "hono/cookie";
 import type { AppEnv, Deps } from "./context";
 import type { Env } from "./env";
+import { processErasureJobs } from "./lib/erasure";
 import { loadSession } from "./lib/session";
 import { adminApiRoutes, adminPageRoutes } from "./routes/admin";
 import { meRoutes, wellKnownRoutes } from "./routes/api";
@@ -99,5 +100,6 @@ export default {
   fetch: app.fetch,
   async scheduled(_controller: unknown, env: Env, ctx: { waitUntil(p: Promise<unknown>): void }) {
     ctx.waitUntil(cleanupExpired(env));
+    ctx.waitUntil(processErasureJobs(env, (input, init) => fetch(input, init), Date.now()));
   },
 };

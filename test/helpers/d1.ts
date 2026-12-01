@@ -3,7 +3,7 @@
  * SQL (migrations, RETURNING, ON CONFLICT) without miniflare or native deps.
  * Like D1, it rejects `undefined`/boolean bindings (node:sqlite throws).
  */
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { Db, DbStatement } from "../../src/env";
 
@@ -40,7 +40,10 @@ export class TestD1 implements Db {
   constructor() {
     this.raw = new DatabaseSync(":memory:");
     this.raw.exec("PRAGMA foreign_keys = ON;");
-    this.raw.exec(readFileSync(new URL("../../migrations/0001_init.sql", import.meta.url), "utf8"));
+    const dir = new URL("../../migrations/", import.meta.url);
+    for (const f of readdirSync(dir).filter((n) => n.endsWith(".sql")).sort()) {
+      this.raw.exec(readFileSync(new URL(f, dir), "utf8"));
+    }
   }
   prepare(sql: string): DbStatement {
     return new Statement(this.raw, sql);

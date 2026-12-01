@@ -91,6 +91,9 @@ export function Layout(props: PageProps & { title: string; children: Child }) {
               {tr("footer.saas")} ↗
             </a>
           </p>
+          <p>
+            <a href="https://tamma.dev/privacy">{tr("footer.privacy")}</a> · <a href="https://tamma.dev/terms">{tr("footer.terms")}</a>
+          </p>
         </footer>
       </body>
     </html>

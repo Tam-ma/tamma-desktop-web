@@ -183,6 +183,26 @@ export async function notifyBrainRevoke(
   return res.ok;
 }
 
+/**
+ * Erase everything tamma-brain holds for a seat (account deletion): the
+ * gateway's device keys and the Tamma AI Lite seat storage. Resolves to:
+ *   - `done`: erased, or tamma-brain isn't configured (so it holds nothing);
+ *   - `retry`: brain unreachable / error / endpoint not deployed yet.
+ */
+export async function brainEraseSeat(
+  env: Env,
+  fetchImpl: typeof fetch,
+  target: { tenantId: string; seatId: string },
+): Promise<"done" | "retry"> {
+  const res = await brainAdminRequest<unknown>(env, fetchImpl, "POST", "/v1/seats/erase", {
+    tenant_id: target.tenantId,
+    seat_id: target.seatId,
+  });
+  if (res.ok || res.reason === "unconfigured") return "done";
+  console.error(`tamma-brain seat erase failed: ${res.reason}${res.status ? ` ${res.status}` : ""}`);
+  return "retry";
+}
+
 export function fetchBrainAnalytics(
   env: Pick<Env, "TAMMA_BRAIN_URL" | "TAMMA_BRAIN_ADMIN_TOKEN">,
   fetchImpl: typeof fetch,
