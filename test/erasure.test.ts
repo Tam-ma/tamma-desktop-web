@@ -9,13 +9,13 @@ const tables = ["users", "accounts", "oauth_identities", "sessions", "desktop_de
 
 describe("account export and deletion", () => {
   let h: Harness;
-  let brain: { revoke: unknown[]; erase: unknown[]; eraseStatus: number };
+  let brain: { revoke: unknown[]; erase: unknown[]; eraseStatus: number; logged: boolean };
   let stripeDeletes: string[];
   let stripeStatus: number;
 
   beforeEach(async () => {
     h = await createHarness();
-    brain = { revoke: [], erase: [], eraseStatus: 200 };
+    brain = { revoke: [], erase: [], eraseStatus: 200, logged: true };
     stripeDeletes = [];
     stripeStatus = 200;
     h.mock.on("https://brain.test/v1/devices/revoke", (_u, init) => {
@@ -24,7 +24,8 @@ describe("account export and deletion", () => {
     });
     h.mock.on("https://brain.test/v1/seats/erase", (_u, init) => {
       brain.erase.push(JSON.parse(String(init?.body)));
-      return json(brain.eraseStatus < 300 ? { erased: true, logged: true } : { erased: false }, brain.eraseStatus);
+      if (brain.eraseStatus >= 300) return json({ erased: false }, brain.eraseStatus);
+      return json(brain.logged ? { erased: true, logged: true } : { erased: true }, brain.eraseStatus);
     });
     h.mock.on("https://api.stripe.com/v1/customers/", (u, init) => {
       stripeDeletes.push(`${init?.method} ${u.pathname}`);
@@ -166,6 +167,19 @@ describe("account export and deletion", () => {
     expect(h.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM erasure_jobs")!.n).toBe(0);
     expect(brain.erase).toHaveLength(2);
     expect(stripeDeletes).toHaveLength(1); // not repeated
+  });
+
+  it("keeps the job pending when tamma-brain erased the seat but did not log it", async () => {
+    const { jar, csrf, userId, accountId } = await h.login("unlogged@example.com");
+    seed(userId, accountId);
+    brain.logged = false;
+    await h.postJson("/api/v1/account/delete", { confirm_email: "unlogged@example.com" }, { jar, csrf });
+    expect(h.db.get<Record<string, unknown>>("SELECT * FROM erasure_jobs")).toMatchObject({ brain_done: 0, stripe_done: 1, last_error: "brain" });
+
+    brain.logged = true;
+    await processErasureJobs(h.env, h.mock.fetch, T0 + 3_600_000);
+    expect(h.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM erasure_jobs")!.n).toBe(0);
+    expect(brain.erase).toHaveLength(2);
   });
 
   it("the account page shows the export link and the delete form", async () => {

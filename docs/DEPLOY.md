@@ -141,7 +141,7 @@ production.
 
 - Users export and delete their own data on `/account` ("Your data"). Deletion is immediate in D1. Off-site work (tamma-brain device revoke and `POST /v1/seats/erase`, Stripe customer delete) is queued in `erasure_jobs` (opaque ids only) and retried by the hourly cron. It needs `TAMMA_BRAIN_URL` + `TAMMA_BRAIN_ADMIN_TOKEN` and `STRIPE_SECRET_KEY`.
 - An erase counts as done only when tamma-brain's reply has `"logged": true`. Only the tamma-brain router adds it, after writing the erasure log that is replayed after a backup restore. So `TAMMA_BRAIN_URL` must reach the router with its route on (`https://brain.tamma.dev`). A reply straight from the gateway leaves the job pending.
-- Deploy tamma-brain's `/v1/seats/erase` before (or with) this Worker. Until then, jobs keep retrying and log `ERASURE.JOB.STUCK` after about 7 days, then retry daily. Search the Worker logs for `ERASURE.JOB.STUCK`.
+- A seat erase finishes only once tamma-brain's router is live: tamma-brain#23 deployed, its `ERASURE_LOG` KV namespace created, and the `brain.tamma.dev/*` route on. Until then, jobs keep retrying and log `ERASURE.JOB.STUCK` after about 7 days, then retry daily. Search the Worker logs for `ERASURE.JOB.STUCK`.
 - Migration `0002_erasure_jobs.sql` is applied by the deploy workflow before the Worker is deployed.
 - Requests that arrive by email: after verifying the person, an admin (in `ADMIN_EMAILS`) calls `POST /api/v1/admin/privacy/export` `{email}` or `POST /api/v1/admin/privacy/delete` `{email, confirm_email}`. Both need an admin session and the CSRF token. Run them from the browser console while signed in on `/admin` (the token is the page's hidden `csrf_token` field):
 
