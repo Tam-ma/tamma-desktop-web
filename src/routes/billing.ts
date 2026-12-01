@@ -225,24 +225,7 @@ async function handleCheckoutCompleted(
   if (cs.client_reference_id && cs.metadata?.account_id && cs.client_reference_id !== cs.metadata.account_id) return;
   const account = await findAccount(c, accountId, null);
   if (!account) {
-    // The account was deleted before Stripe finished checkout: delete the
-    // customer Stripe just created (it holds the person's email).
-    // Never touch a customer that still belongs to an existing account.
-    // Only act on sessions this app created (both account markers, a plan,
-    // subscription mode), so a checkout from another product on the same
-    // Stripe account is never touched.
-    const ours =
-      typeof cs.client_reference_id === "string" &&
-      cs.client_reference_id.length > 0 &&
-      cs.metadata?.account_id === cs.client_reference_id &&
-      (cs.metadata?.plan === "pro" || cs.metadata?.plan === "team") &&
-      cs.mode === "subscription";
-    const owner =
-      ours && typeof cs.customer === "string" && cs.customer.length > 0 ? await findAccount(c, null, cs.customer) : null;
-    if (ours && !owner && typeof cs.customer === "string" && cs.customer.length > 0) {
-      const jobId = await enqueueStripeCustomerErasure(c.env, cs.customer, c.var.deps.now());
-      await waitUntil(c, runErasureJob(c.env, c.var.deps.fetch, jobId, c.var.deps.now()));
-    }
+    await eraseOrphanCheckoutCustomer(c, cs);
     return;
   }
   const plan = cs.metadata?.plan === "pro" || cs.metadata?.plan === "team" ? cs.metadata.plan : null;
@@ -252,6 +235,35 @@ async function handleCheckoutCompleted(
     subscriptionId: cs.subscription ?? account.stripe_subscription_id,
     ...(paid && plan ? { tier: plan, status: "active" } : {}),
   });
+  // The account may have been deleted between the lookup above and the
+  // update (D1 runs these separately). Then the update matched nothing and
+  // the deletion job read no customer id: delete the customer here.
+  if (!(await findAccount(c, account.id, null))) await eraseOrphanCheckoutCustomer(c, cs);
+}
+
+/**
+ * The account was deleted before (or while) Stripe finished checkout: delete
+ * the customer Stripe just created (it holds the person's email). Never touch
+ * a customer that still belongs to an existing account. Only act on sessions
+ * this app created (both account markers, a plan, subscription mode), so a
+ * checkout from another product on the same Stripe account is never touched.
+ */
+async function eraseOrphanCheckoutCustomer(
+  c: Ctx,
+  cs: { client_reference_id?: string | null; customer?: string | null; mode?: string; metadata?: Record<string, string> },
+) {
+  const ours =
+    typeof cs.client_reference_id === "string" &&
+    cs.client_reference_id.length > 0 &&
+    cs.metadata?.account_id === cs.client_reference_id &&
+    (cs.metadata?.plan === "pro" || cs.metadata?.plan === "team") &&
+    cs.mode === "subscription";
+  const owner =
+    ours && typeof cs.customer === "string" && cs.customer.length > 0 ? await findAccount(c, null, cs.customer) : null;
+  if (ours && !owner && typeof cs.customer === "string" && cs.customer.length > 0) {
+    const jobId = await enqueueStripeCustomerErasure(c.env, cs.customer, c.var.deps.now());
+    await waitUntil(c, runErasureJob(c.env, c.var.deps.fetch, jobId, c.var.deps.now()));
+  }
 }
 
 async function handleInvoiceFailed(

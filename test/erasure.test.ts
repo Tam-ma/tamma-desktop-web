@@ -79,6 +79,22 @@ describe("account export and deletion", () => {
     expect(body.sign_in_links.length).toBeGreaterThan(0);
     expect(text).not.toContain("SECRET_DEVICE_CODE_HASH");
     expect(text).not.toContain("ABCD-EFGH");
+    for (const { token_hash } of h.db.raw.prepare("SELECT token_hash FROM magic_links").all() as Array<{ token_hash: string }>) {
+      expect(text).not.toContain(token_hash);
+    }
+  });
+
+  it("deletes a Stripe customer linked by a checkout that lands just before the deletion batch", async () => {
+    const { jar, csrf, accountId } = await h.login("race@example.com");
+    // The webhook links the customer after deleteAccount's reads but before its batch.
+    const realBatch = h.env.DB.batch.bind(h.env.DB);
+    h.env.DB.batch = (async (stmts: Parameters<typeof realBatch>[0]) => {
+      h.db.raw.prepare("UPDATE accounts SET stripe_customer_id = 'cus_race' WHERE id = ?").run(accountId);
+      return realBatch(stmts);
+    }) as typeof h.env.DB.batch;
+    const res = await h.postJson("/api/v1/account/delete", { confirm_email: "race@example.com" }, { jar, csrf });
+    expect(res.status).toBe(200);
+    expect(stripeDeletes).toEqual(["DELETE /v1/customers/cus_race"]);
   });
 
   it("export requires a session", async () => {
@@ -297,10 +313,10 @@ describe("brainEraseSeat", () => {
     const env = { TAMMA_BRAIN_URL: "https://brain.test/", TAMMA_BRAIN_ADMIN_TOKEN: "t" } as unknown as Env;
     expect(await brainEraseSeat(env, ok204, target)).toBe("done");
   });
-  it("treats a 2xx with a body that is not JSON as done", async () => {
+  it("retries a 2xx whose body is not JSON (it may come from the wrong host)", async () => {
     const env = { TAMMA_BRAIN_URL: "https://brain.test/", TAMMA_BRAIN_ADMIN_TOKEN: "t" } as unknown as Env;
-    const okText: typeof fetch = async () => new Response("erased", { status: 200 });
-    expect(await brainEraseSeat(env, okText, target)).toBe("done");
+    const okHtml: typeof fetch = async () => new Response("<html>parked</html>", { status: 200 });
+    expect(await brainEraseSeat(env, okHtml, target)).toBe("retry");
   });
   it("counts a fully unconfigured brain as holding nothing, but retries a half-configured one", async () => {
     expect(await brainEraseSeat({} as unknown as Env, ok204, target)).toBe("done");

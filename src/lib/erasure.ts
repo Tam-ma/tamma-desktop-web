@@ -53,9 +53,9 @@ export interface AccountExport {
     created_at: string;
   };
   devices: Array<{ device_id: string; label: string | null; key_thumbprint: string; last_seen_at: string | null; created_at: string; revoked_at: string | null }>;
-  /** Device sign-in requests you approved that have not expired yet (deleted after expiry). */
+  /** Device sign-in requests you approved, kept until a day after they expire. */
   device_sign_in_requests: Array<{ device_id: string; label: string | null; key_thumbprint: string; status: string; created_at: string; expires_at: string }>;
-  /** Unused or recent sign-in links sent to your email (the link itself is never stored, only a hash). */
+  /** Sign-in links sent to your email, kept until a day after they expire (only their times; the link is never stored, only a hash). */
   sign_in_links: Array<{ created_at: string; expires_at: string; used_at: string | null }>;
   active_sessions: number;
   notes: string[];

@@ -107,7 +107,7 @@ export interface BrainPackListResponse {
   packs: BrainPackInfo[];
 }
 
-export type BrainErrorReason = "unconfigured" | "misconfigured" | "unauthorized" | "unreachable" | "http_error";
+export type BrainErrorReason = "unconfigured" | "misconfigured" | "unauthorized" | "unreachable" | "http_error" | "bad_response";
 
 export type BrainResult<T> =
   | { ok: true; data: T }
@@ -165,16 +165,16 @@ async function brainAdminRequest<T>(
     if (!res.ok) {
       return { ok: false, reason: "http_error", status: res.status };
     }
-    // A 2xx is a success even with an empty or non-JSON body; callers that
-    // need data treat a missing body as empty.
+    // A 2xx with an empty body (e.g. 204) is still a success. A 2xx whose
+    // body is not JSON is not: it may come from the wrong host (a proxy or a
+    // parked page), and for an erase the safe answer is to retry.
     const text = await res.text();
-    let data: T | undefined;
+    if (text.trim() === "") return { ok: true, data: undefined as T };
     try {
-      data = (text.trim() === "" ? undefined : JSON.parse(text)) as T;
+      return { ok: true, data: JSON.parse(text) as T };
     } catch {
-      data = undefined;
+      return { ok: false, reason: "bad_response", status: res.status };
     }
-    return { ok: true, data: data as T };
   } catch {
     return { ok: false, reason: "unreachable" };
   }
