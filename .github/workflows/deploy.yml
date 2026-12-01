@@ -184,7 +184,7 @@ jobs:
       # router with its erasure log: one synthetic seat erase must come back
       # with `logged: true`. Warns on every deploy; fails only when asked
       # (brain_erase_check), so desktop-web can still deploy before the router
-      # is live. Account-deletion jobs stay pending until this passes.
+      # is live. Account-deletion jobs stay pending until the router logs erases.
       - name: Check that seat erases are logged by tamma-brain
         if: steps.creds.outputs.ready == 'true'
         env:

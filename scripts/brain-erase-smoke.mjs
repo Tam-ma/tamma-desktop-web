@@ -43,14 +43,21 @@ try {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, Accept: "application/json", "Content-Type": "application/json" },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(15000),
+    // The point is to prove the URL reaches the router itself: a redirect is
+    // a failure (and must not carry the request elsewhere).
+    redirect: "manual",
+    // Same limit as the Worker's own calls (src/lib/brain.ts).
+    signal: AbortSignal.timeout(5000),
   });
 } catch (e) {
-  finish(false, `tamma-brain at ${host} is unreachable: ${e?.name ?? "error"}`);
+  const why = e?.name === "TimeoutError" ? "no answer within 5 s" : "the request failed (unreachable host, or a URL or token fetch rejects)";
+  finish(false, `tamma-brain at ${host}: ${why}`);
 }
 
 const text = await res.text();
+if (res.status >= 300 && res.status < 400) finish(false, `tamma-brain at ${host} answered with a redirect (HTTP ${res.status}); TAMMA_BRAIN_URL must point at the router itself`);
 if (!res.ok) finish(false, `tamma-brain at ${host} answered the synthetic erase with HTTP ${res.status}`);
+if (text.trim() === "") finish(false, `tamma-brain at ${host} answered 2xx with an empty body, so the erase was not logged`);
 let reply;
 try {
   reply = JSON.parse(text);
