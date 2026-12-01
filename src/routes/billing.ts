@@ -217,6 +217,7 @@ async function handleCheckoutCompleted(
     customer?: string | null;
     subscription?: string | null;
     payment_status?: string;
+    mode?: string;
     metadata?: Record<string, string>;
   },
 ) {
@@ -227,9 +228,18 @@ async function handleCheckoutCompleted(
     // The account was deleted before Stripe finished checkout: delete the
     // customer Stripe just created (it holds the person's email).
     // Never touch a customer that still belongs to an existing account.
+    // Only act on sessions this app created (both account markers, a plan,
+    // subscription mode), so a checkout from another product on the same
+    // Stripe account is never touched.
+    const ours =
+      typeof cs.client_reference_id === "string" &&
+      cs.client_reference_id.length > 0 &&
+      cs.metadata?.account_id === cs.client_reference_id &&
+      (cs.metadata?.plan === "pro" || cs.metadata?.plan === "team") &&
+      cs.mode === "subscription";
     const owner =
-      typeof cs.customer === "string" && cs.customer.length > 0 ? await findAccount(c, null, cs.customer) : null;
-    if (!owner && typeof accountId === "string" && accountId.length > 0 && typeof cs.customer === "string" && cs.customer.length > 0) {
+      ours && typeof cs.customer === "string" && cs.customer.length > 0 ? await findAccount(c, null, cs.customer) : null;
+    if (ours && !owner && typeof cs.customer === "string" && cs.customer.length > 0) {
       const jobId = await enqueueStripeCustomerErasure(c.env, cs.customer, c.var.deps.now());
       await waitUntil(c, runErasureJob(c.env, c.var.deps.fetch, jobId, c.var.deps.now()));
     }

@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { MAX_ERASURE_ATTEMPTS, processErasureJobs } from "../src/lib/erasure";
+import { brainEraseSeat } from "../src/lib/brain";
+import type { Env } from "../src/env";
 import { signStripePayload } from "../src/lib/stripe";
 import { createHarness, json, T0, type Harness } from "./helpers/harness";
 
@@ -195,7 +197,7 @@ describe("account export and deletion", () => {
     const raw = JSON.stringify({
       id: "evt_late",
       type: "checkout.session.completed",
-      data: { object: { client_reference_id: accountId, customer: "cus_late", subscription: "sub_late", payment_status: "paid", metadata: { account_id: accountId, plan: "pro" } } },
+      data: { object: { client_reference_id: accountId, customer: "cus_late", subscription: "sub_late", payment_status: "paid", mode: "subscription", metadata: { account_id: accountId, plan: "pro" } } },
     });
     const sig = await signStripePayload(raw, h.env.STRIPE_WEBHOOK_SECRET!, Math.floor(h.clock.now / 1000));
     const res = await h.request("/api/v1/billing/stripe/webhook", { method: "POST", body: raw, headers: { "content-type": "application/json", "stripe-signature": sig } });
@@ -211,7 +213,7 @@ describe("account export and deletion", () => {
     const raw = JSON.stringify({
       id: "evt_ghost",
       type: "checkout.session.completed",
-      data: { object: { client_reference_id: "acct_gone", customer: "cus_kept", payment_status: "paid", metadata: { account_id: "acct_gone", plan: "pro" } } },
+      data: { object: { client_reference_id: "acct_gone", customer: "cus_kept", payment_status: "paid", mode: "subscription", metadata: { account_id: "acct_gone", plan: "pro" } } },
     });
     const sig = await signStripePayload(raw, h.env.STRIPE_WEBHOOK_SECRET!, Math.floor(h.clock.now / 1000));
     expect((await h.request("/api/v1/billing/stripe/webhook", { method: "POST", body: raw, headers: { "content-type": "application/json", "stripe-signature": sig } })).status).toBe(200);
@@ -233,5 +235,51 @@ describe("account export and deletion", () => {
     expect(await del.json()).toEqual({ deleted: true });
     expect(admin.db.get("SELECT 1 AS x FROM users WHERE email = 'person@example.com'")).toBeUndefined();
     expect(admin.db.get("SELECT 1 AS x FROM users WHERE email = 'ops@example.com'")).toBeDefined();
+  });
+
+  it("ignores a checkout for an unknown account that this app did not create", async () => {
+    for (const [i, obj] of [
+      { client_reference_id: "acct_other", customer: "cus_other", payment_status: "paid", mode: "payment", metadata: { account_id: "acct_other", plan: "pro" } },
+      { client_reference_id: "acct_other", customer: "cus_other", payment_status: "paid", mode: "subscription", metadata: { plan: "pro" } },
+      { client_reference_id: "acct_other", customer: "cus_other", payment_status: "paid", mode: "subscription", metadata: { account_id: "acct_other", plan: "enterprise" } },
+      { customer: "cus_other", payment_status: "paid", mode: "subscription", metadata: { account_id: "acct_other", plan: "pro" } },
+    ].entries()) {
+      const raw = JSON.stringify({ id: `evt_other_${i}`, type: "checkout.session.completed", data: { object: obj } });
+      const sig = await signStripePayload(raw, h.env.STRIPE_WEBHOOK_SECRET!, Math.floor(h.clock.now / 1000));
+      expect((await h.request("/api/v1/billing/stripe/webhook", { method: "POST", body: raw, headers: { "content-type": "application/json", "stripe-signature": sig } })).status).toBe(200);
+    }
+    expect(stripeDeletes).toEqual([]);
+    expect(jobs()).toBe(0);
+  });
+
+  it("admin privacy endpoints refuse non-admins, bad CSRF, a foreign Origin, and self-deletion", async () => {
+    const admin = await createHarness({ ADMIN_EMAILS: "ops@example.com" });
+    admin.mock.on("https://brain.test/", () => json({ ok: true }));
+    const person = await admin.login("person@example.com");
+    const ops = await admin.login("ops@example.com");
+    const body = { email: "person@example.com", confirm_email: "person@example.com" };
+    expect((await admin.postJson("/api/v1/admin/privacy/delete", body, { jar: person.jar, csrf: person.csrf })).status).toBe(403);
+    expect((await admin.postJson("/api/v1/admin/privacy/delete", body)).status).toBe(401);
+    expect((await admin.postJson("/api/v1/admin/privacy/delete", body, { jar: ops.jar, csrf: "wrong" })).status).toBe(403);
+    expect((await admin.postJson("/api/v1/admin/privacy/export", { email: "person@example.com" }, { jar: ops.jar, csrf: "wrong" })).status).toBe(403);
+    expect((await admin.postJson("/api/v1/admin/privacy/delete", body, { jar: ops.jar, csrf: ops.csrf, headers: { origin: "https://evil.example" } })).status).toBe(403);
+    const self = await admin.postJson("/api/v1/admin/privacy/delete", { email: "ops@example.com", confirm_email: "ops@example.com" }, { jar: ops.jar, csrf: ops.csrf });
+    expect(self.status).toBe(400);
+    expect(admin.db.get("SELECT 1 AS x FROM users WHERE email = 'person@example.com'")).toBeDefined();
+    expect(admin.db.get("SELECT 1 AS x FROM users WHERE email = 'ops@example.com'")).toBeDefined();
+  });
+});
+
+describe("brainEraseSeat", () => {
+  const target = { tenantId: "t1", seatId: "s1" };
+  const ok204: typeof fetch = async () => new Response(null, { status: 204 });
+  it("treats a 2xx with an empty body as done", async () => {
+    const env = { TAMMA_BRAIN_URL: "https://brain.test/", TAMMA_BRAIN_ADMIN_TOKEN: "t" } as unknown as Env;
+    expect(await brainEraseSeat(env, ok204, target)).toBe("done");
+  });
+  it("counts a fully unconfigured brain as holding nothing, but retries a half-configured one", async () => {
+    expect(await brainEraseSeat({} as unknown as Env, ok204, target)).toBe("done");
+    expect(await brainEraseSeat({ TAMMA_BRAIN_URL: "https://brain.test/" } as unknown as Env, ok204, target)).toBe("retry");
+    expect(await brainEraseSeat({ TAMMA_BRAIN_ADMIN_TOKEN: "t" } as unknown as Env, ok204, target)).toBe("retry");
   });
 });
