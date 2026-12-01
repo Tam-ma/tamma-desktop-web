@@ -47,11 +47,16 @@ export interface AccountExport {
     seat_tier: string;
     tamma_ai_enabled: boolean;
     stripe_customer_id: string | null;
+    stripe_subscription_id: string | null;
     subscription_status: string | null;
     current_period_end: string | null;
     created_at: string;
   };
   devices: Array<{ device_id: string; label: string | null; key_thumbprint: string; last_seen_at: string | null; created_at: string; revoked_at: string | null }>;
+  /** Device sign-in requests you approved, kept until a day after they expire. */
+  device_sign_in_requests: Array<{ device_id: string; label: string | null; key_thumbprint: string; status: string; created_at: string; expires_at: string }>;
+  /** Sign-in links sent to your email, kept until a day after they expire (only their times; the link is never stored, only a hash). */
+  sign_in_links: Array<{ created_at: string; expires_at: string; used_at: string | null }>;
   active_sessions: number;
   notes: string[];
 }
@@ -67,10 +72,20 @@ export async function buildAccountExport(c: Ctx, s: ErasureSubject): Promise<Acc
     .first<{ id: string; email: string; email_verified_at: number | null; display_name: string | null; avatar_url: string | null; created_at: number; updated_at: number }>();
   const account = await db
     .prepare(
-      "SELECT id, seat_tier, tamma_ai_enabled, stripe_customer_id, subscription_status, current_period_end, created_at FROM accounts WHERE id = ?",
+      "SELECT id, seat_tier, tamma_ai_enabled, stripe_customer_id, stripe_subscription_id, subscription_status, current_period_end, created_at FROM accounts WHERE id = ?",
     )
     .bind(s.accountId)
-    .first<{ id: string; seat_tier: string; tamma_ai_enabled: number; stripe_customer_id: string | null; subscription_status: string | null; current_period_end: number | null; created_at: number }>();
+    .first<{ id: string; seat_tier: string; tamma_ai_enabled: number; stripe_customer_id: string | null; stripe_subscription_id: string | null; subscription_status: string | null; current_period_end: number | null; created_at: number }>();
+  const { results: deviceRequests } = await db
+    .prepare(
+      "SELECT device_id, label, key_thumbprint, status, created_at, expires_at FROM device_auth_requests WHERE approved_user_id = ? ORDER BY created_at",
+    )
+    .bind(s.userId)
+    .all<{ device_id: string; label: string | null; key_thumbprint: string; status: string; created_at: number; expires_at: number }>();
+  const { results: links } = await db
+    .prepare("SELECT created_at, expires_at, consumed_at FROM magic_links WHERE email = ? ORDER BY created_at")
+    .bind(user?.email ?? s.email)
+    .all<{ created_at: number; expires_at: number; consumed_at: number | null }>();
   const { results: identities } = await db
     .prepare("SELECT provider, provider_user_id, email, created_at FROM oauth_identities WHERE user_id = ? ORDER BY created_at")
     .bind(s.userId)
@@ -105,6 +120,7 @@ export async function buildAccountExport(c: Ctx, s: ErasureSubject): Promise<Acc
       seat_tier: account?.seat_tier ?? s.seatTier,
       tamma_ai_enabled: (account?.tamma_ai_enabled ?? 0) === 1,
       stripe_customer_id: account?.stripe_customer_id ?? null,
+      stripe_subscription_id: account?.stripe_subscription_id ?? null,
       subscription_status: account?.subscription_status ?? null,
       current_period_end: iso(account?.current_period_end),
       created_at: iso(account?.created_at) ?? "",
@@ -117,6 +133,15 @@ export async function buildAccountExport(c: Ctx, s: ErasureSubject): Promise<Acc
       created_at: iso(d.created_at) ?? "",
       revoked_at: iso(d.revoked_at),
     })),
+    device_sign_in_requests: deviceRequests.map((r) => ({
+      device_id: r.device_id,
+      label: r.label,
+      key_thumbprint: r.key_thumbprint,
+      status: r.status,
+      created_at: iso(r.created_at) ?? "",
+      expires_at: iso(r.expires_at) ?? "",
+    })),
+    sign_in_links: links.map((l) => ({ created_at: iso(l.created_at) ?? "", expires_at: iso(l.expires_at) ?? "", used_at: iso(l.consumed_at) })),
     active_sessions: sessions?.n ?? 0,
     notes: [
       "Payment details are held by Stripe, not by Tamma. Use 'Manage billing' to see invoices.",
@@ -137,20 +162,18 @@ export async function deleteAccount(c: Ctx, s: ErasureSubject): Promise<void> {
     .prepare("SELECT device_id FROM desktop_devices WHERE user_id = ?")
     .bind(s.userId)
     .all<{ device_id: string }>();
-  const account = await db
-    .prepare("SELECT stripe_customer_id FROM accounts WHERE id = ?")
-    .bind(s.accountId)
-    .first<{ stripe_customer_id: string | null }>();
   const jobId = randomId("erase");
   const userEmail = await db.prepare("SELECT email FROM users WHERE id = ?").bind(s.userId).first<{ email: string }>();
 
   await db.batch([
     db
       .prepare(
+        // The Stripe customer id is read inside the batch, so a checkout
+        // webhook that links a customer just before deletion is not missed.
         `INSERT INTO erasure_jobs (id, tenant_id, seat_id, device_ids, stripe_customer_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, (SELECT stripe_customer_id FROM accounts WHERE id = ?), ?, ?)`,
       )
-      .bind(jobId, s.accountId, s.userId, JSON.stringify(devices.map((d) => d.device_id)), account?.stripe_customer_id ?? null, now, now),
+      .bind(jobId, s.accountId, s.userId, JSON.stringify(devices.map((d) => d.device_id)), s.accountId, now, now),
     db.prepare("DELETE FROM magic_links WHERE email = ?").bind(userEmail?.email ?? s.email),
     // The account row references the user (owner_user_id ON DELETE CASCADE);
     // deleting the user removes accounts, identities, sessions, devices and

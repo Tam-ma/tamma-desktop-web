@@ -107,7 +107,7 @@ export interface BrainPackListResponse {
   packs: BrainPackInfo[];
 }
 
-export type BrainErrorReason = "unconfigured" | "misconfigured" | "unauthorized" | "unreachable" | "http_error";
+export type BrainErrorReason = "unconfigured" | "misconfigured" | "unauthorized" | "unreachable" | "http_error" | "bad_response";
 
 export type BrainResult<T> =
   | { ok: true; data: T }
@@ -165,10 +165,16 @@ async function brainAdminRequest<T>(
     if (!res.ok) {
       return { ok: false, reason: "http_error", status: res.status };
     }
-    // A 2xx with an empty body (e.g. 204) is still a success.
+    // A 2xx with an empty body (e.g. 204) is still a success. A 2xx whose
+    // body is not JSON is not: it may come from the wrong host (a proxy or a
+    // parked page), and for an erase the safe answer is to retry.
     const text = await res.text();
-    const data = (text.trim() === "" ? undefined : JSON.parse(text)) as T;
-    return { ok: true, data };
+    if (text.trim() === "") return { ok: true, data: undefined as T };
+    try {
+      return { ok: true, data: JSON.parse(text) as T };
+    } catch {
+      return { ok: false, reason: "bad_response", status: res.status };
+    }
   } catch {
     return { ok: false, reason: "unreachable" };
   }
@@ -205,7 +211,13 @@ export async function brainEraseSeat(
     tenant_id: target.tenantId,
     seat_id: target.seatId,
   });
-  if (res.ok || res.reason === "unconfigured") return "done";
+  if (res.ok) return "done";
+  if (res.reason === "unconfigured") {
+    // Without tamma-brain configured there is nothing to erase there. In
+    // production that would mean the secrets were removed: say so loudly.
+    if (env.ENVIRONMENT === "production") console.warn("tamma-brain is not configured; seat erase skipped");
+    return "done";
+  }
   console.error(`tamma-brain seat erase failed: ${res.reason}${res.status ? ` ${res.status}` : ""}`);
   return "retry";
 }
