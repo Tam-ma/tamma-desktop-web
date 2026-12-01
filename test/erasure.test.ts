@@ -205,6 +205,20 @@ describe("account export and deletion", () => {
     expect(jobs()).toBe(0);
   });
 
+  it("never deletes a Stripe customer that still belongs to an existing account", async () => {
+    const { accountId } = await h.login("owner2@example.com");
+    h.db.raw.prepare("UPDATE accounts SET stripe_customer_id = 'cus_kept' WHERE id = ?").run(accountId);
+    const raw = JSON.stringify({
+      id: "evt_ghost",
+      type: "checkout.session.completed",
+      data: { object: { client_reference_id: "acct_gone", customer: "cus_kept", payment_status: "paid", metadata: { account_id: "acct_gone", plan: "pro" } } },
+    });
+    const sig = await signStripePayload(raw, h.env.STRIPE_WEBHOOK_SECRET!, Math.floor(h.clock.now / 1000));
+    expect((await h.request("/api/v1/billing/stripe/webhook", { method: "POST", body: raw, headers: { "content-type": "application/json", "stripe-signature": sig } })).status).toBe(200);
+    expect(stripeDeletes).toEqual([]);
+    expect(jobs()).toBe(0);
+  });
+
   it("an admin can export and delete a person's data by email after verifying them", async () => {
     const admin = await createHarness({ ADMIN_EMAILS: "ops@example.com" });
     admin.mock.on("https://brain.test/", () => json({ ok: true }));

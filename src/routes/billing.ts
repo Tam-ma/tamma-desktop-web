@@ -226,7 +226,10 @@ async function handleCheckoutCompleted(
   if (!account) {
     // The account was deleted before Stripe finished checkout: delete the
     // customer Stripe just created (it holds the person's email).
-    if (typeof accountId === "string" && accountId.length > 0 && typeof cs.customer === "string" && cs.customer.length > 0) {
+    // Never touch a customer that still belongs to an existing account.
+    const owner =
+      typeof cs.customer === "string" && cs.customer.length > 0 ? await findAccount(c, null, cs.customer) : null;
+    if (!owner && typeof accountId === "string" && accountId.length > 0 && typeof cs.customer === "string" && cs.customer.length > 0) {
       const jobId = await enqueueStripeCustomerErasure(c.env, cs.customer, c.var.deps.now());
       await waitUntil(c, runErasureJob(c.env, c.var.deps.fetch, jobId, c.var.deps.now()));
     }
