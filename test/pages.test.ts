@@ -16,7 +16,7 @@ describe("website & portal pages", () => {
     expect(html).toContain('href="https://saas.example"');
     expect(html).toContain("separate product");
     expect(html).toContain("Tamma SaaS: coming soon");
-    expect(html).toContain("never receives your code, diffs, or AI outputs");
+    expect(html).toContain("which AI tools and models you have set up");
     // Old demo-data media and claims we must not make.
     expect(html).not.toContain("/media/");
     for (const banned of ["failover", "Pool ", "orc tokens", "code stays on your machine", "Shared team context", "switch-back"]) {
