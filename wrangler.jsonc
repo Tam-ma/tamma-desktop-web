@@ -26,8 +26,13 @@
   "triggers": {
     "crons": ["17 * * * *"]
   },
+  // No per-request invocation logs: they would record visitors' IP addresses
+  // (privacy policy: "not logged"). Console output (e.g. ERASURE.JOB.STUCK) is kept.
   "observability": {
-    "enabled": true
+    "enabled": true,
+    "logs": {
+      "invocation_logs": false
+    }
   },
   "vars": {
     "ENVIRONMENT": "production",

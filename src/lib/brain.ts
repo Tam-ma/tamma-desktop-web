@@ -107,7 +107,7 @@ export interface BrainPackListResponse {
   packs: BrainPackInfo[];
 }
 
-export type BrainErrorReason = "unconfigured" | "unauthorized" | "unreachable" | "http_error";
+export type BrainErrorReason = "unconfigured" | "misconfigured" | "unauthorized" | "unreachable" | "http_error";
 
 export type BrainResult<T> =
   | { ok: true; data: T }
@@ -130,14 +130,19 @@ async function brainAdminRequest<T>(
   path: string,
   body?: unknown,
 ): Promise<BrainResult<T>> {
-  if (!env.TAMMA_BRAIN_URL || !env.TAMMA_BRAIN_ADMIN_TOKEN) {
+  if (!env.TAMMA_BRAIN_URL && !env.TAMMA_BRAIN_ADMIN_TOKEN) {
     return { ok: false, reason: "unconfigured" };
+  }
+  // Only one of the two set, or a bad URL: a deployment mistake, not
+  // "no tamma-brain". Callers that must not lose work (seat erase) retry.
+  if (!env.TAMMA_BRAIN_URL || !env.TAMMA_BRAIN_ADMIN_TOKEN) {
+    return { ok: false, reason: "misconfigured" };
   }
   let url: URL;
   try {
     url = new URL(path, env.TAMMA_BRAIN_URL);
   } catch {
-    return { ok: false, reason: "unconfigured" };
+    return { ok: false, reason: "misconfigured" };
   }
   try {
     const headers: Record<string, string> = {
@@ -160,7 +165,9 @@ async function brainAdminRequest<T>(
     if (!res.ok) {
       return { ok: false, reason: "http_error", status: res.status };
     }
-    const data = (await res.json()) as T;
+    // A 2xx with an empty body (e.g. 204) is still a success.
+    const text = await res.text();
+    const data = (text.trim() === "" ? undefined : JSON.parse(text)) as T;
     return { ok: true, data };
   } catch {
     return { ok: false, reason: "unreachable" };
@@ -181,6 +188,26 @@ export async function notifyBrainRevoke(
     console.error("tamma-brain revoke notification failed");
   }
   return res.ok;
+}
+
+/**
+ * Erase everything tamma-brain holds for a seat (account deletion): the
+ * gateway's device keys and the Tamma AI Lite seat storage. Resolves to:
+ *   - `done`: erased, or tamma-brain isn't configured (so it holds nothing);
+ *   - `retry`: brain unreachable / error / endpoint not deployed yet.
+ */
+export async function brainEraseSeat(
+  env: Env,
+  fetchImpl: typeof fetch,
+  target: { tenantId: string; seatId: string },
+): Promise<"done" | "retry"> {
+  const res = await brainAdminRequest<unknown>(env, fetchImpl, "POST", "/v1/seats/erase", {
+    tenant_id: target.tenantId,
+    seat_id: target.seatId,
+  });
+  if (res.ok || res.reason === "unconfigured") return "done";
+  console.error(`tamma-brain seat erase failed: ${res.reason}${res.status ? ` ${res.status}` : ""}`);
+  return "retry";
 }
 
 export function fetchBrainAnalytics(

@@ -136,3 +136,21 @@ pnpm dev                          # http://localhost:8787
 With `ENVIRONMENT=development` and no `RESEND_API_KEY`, magic links are
 printed to the Wrangler console. That only happens in development, never in
 production.
+
+## Account deletion and privacy requests
+
+- Users export and delete their own data on `/account` ("Your data"). Deletion is immediate in D1. Off-site work (tamma-brain device revoke and `POST /v1/seats/erase`, Stripe customer delete) is queued in `erasure_jobs` (opaque ids only) and retried by the hourly cron. It needs `TAMMA_BRAIN_URL` + `TAMMA_BRAIN_ADMIN_TOKEN` and `STRIPE_SECRET_KEY`.
+- Deploy tamma-brain's `/v1/seats/erase` before (or with) this Worker. Until then, jobs keep retrying and log `ERASURE.JOB.STUCK` after about 7 days, then retry daily. Search the Worker logs for `ERASURE.JOB.STUCK`.
+- Migration `0002_erasure_jobs.sql` is applied by the deploy workflow before the Worker is deployed.
+- Requests that arrive by email: after verifying the person, an admin (in `ADMIN_EMAILS`) calls `POST /api/v1/admin/privacy/export` `{email}` or `POST /api/v1/admin/privacy/delete` `{email, confirm_email}`. Both need an admin session and the CSRF token. Run them from the browser console while signed in on `/admin` (the token is the page's hidden `csrf_token` field):
+
+  ```js
+  const csrf = document.querySelector('input[name="csrf_token"]').value;
+  const call = (path, body) => fetch(path, { method: "POST", headers: { "content-type": "application/json", "x-csrf-token": csrf }, body: JSON.stringify(body) });
+  // Export: save the JSON and send it to the person.
+  await (await call("/api/v1/admin/privacy/export", { email: "person@example.com" })).json();
+  // Delete: the email is typed twice on purpose. Admins cannot delete their own account here.
+  await (await call("/api/v1/admin/privacy/delete", { email: "person@example.com", confirm_email: "person@example.com" })).json();
+  ```
+- Corrections (GDPR Art. 16) have no endpoint. Fix the row with `wrangler d1 execute` and record it in the request register.
+- The Stripe webhook deletes a customer when a checkout finishes for an account that no longer exists. It only acts on sessions this app created (`client_reference_id` equal to `metadata.account_id`, `metadata.plan` `pro` or `team`, `mode=subscription`), but keep this Stripe account dedicated to Tamma Desktop anyway.

@@ -23,7 +23,7 @@ function trimTrailingSlashes(raw: string): string {
 export const pageRoutes = new Hono<AppEnv>();
 
 pageRoutes.get("/", (c) =>
-  renderPage(c, HomePage({ ...pageProps(c), downloadBase: "/download" })),
+  renderPage(c, HomePage({ ...pageProps(c), downloadBase: "/download", deleted: c.req.query("deleted") === "1" })),
 );
 
 pageRoutes.get("/download", (c) => {
@@ -90,5 +90,5 @@ pageRoutes.get("/account", async (c) => {
   )
     .bind(s.accountId)
     .all<DeviceRow>();
-  return renderPage(c, AccountPage({ ...pageProps(c), devices: results }));
+  return renderPage(c, AccountPage({ ...pageProps(c), devices: results, deleteError: c.req.query("err") === "delete_confirm" }));
 });

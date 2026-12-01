@@ -72,3 +72,17 @@ export async function stripePost<T>(
   if (!res.ok) throw new StripeError(res.status);
   return (await res.json()) as T;
 }
+
+/**
+ * DELETE a Stripe object (used for erasing a customer on account deletion;
+ * Stripe cancels the customer's subscriptions immediately). A 404 means it is
+ * already gone and counts as success.
+ */
+export async function stripeDelete(fetchImpl: typeof fetch, secretKey: string, path: string): Promise<void> {
+  const res = await fetchImpl(`https://api.stripe.com${path}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${secretKey}` },
+  });
+  if (res.status === 404) return;
+  if (!res.ok) throw new StripeError(res.status);
+}

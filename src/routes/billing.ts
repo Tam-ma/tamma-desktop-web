@@ -4,7 +4,8 @@
  */
 import { Hono } from "hono";
 import type { AppEnv, Ctx } from "../context";
-import { origin } from "../context";
+import { origin, waitUntil } from "../context";
+import { enqueueStripeCustomerErasure, runErasureJob } from "../lib/erasure";
 import type { Env, SeatTier } from "../env";
 import { apiError, isFormRequest, readFields } from "../lib/http";
 import { csrfOk } from "../lib/session";
@@ -216,13 +217,34 @@ async function handleCheckoutCompleted(
     customer?: string | null;
     subscription?: string | null;
     payment_status?: string;
+    mode?: string;
     metadata?: Record<string, string>;
   },
 ) {
   const accountId = cs.client_reference_id ?? cs.metadata?.account_id;
   if (cs.client_reference_id && cs.metadata?.account_id && cs.client_reference_id !== cs.metadata.account_id) return;
   const account = await findAccount(c, accountId, null);
-  if (!account) return;
+  if (!account) {
+    // The account was deleted before Stripe finished checkout: delete the
+    // customer Stripe just created (it holds the person's email).
+    // Never touch a customer that still belongs to an existing account.
+    // Only act on sessions this app created (both account markers, a plan,
+    // subscription mode), so a checkout from another product on the same
+    // Stripe account is never touched.
+    const ours =
+      typeof cs.client_reference_id === "string" &&
+      cs.client_reference_id.length > 0 &&
+      cs.metadata?.account_id === cs.client_reference_id &&
+      (cs.metadata?.plan === "pro" || cs.metadata?.plan === "team") &&
+      cs.mode === "subscription";
+    const owner =
+      ours && typeof cs.customer === "string" && cs.customer.length > 0 ? await findAccount(c, null, cs.customer) : null;
+    if (ours && !owner && typeof cs.customer === "string" && cs.customer.length > 0) {
+      const jobId = await enqueueStripeCustomerErasure(c.env, cs.customer, c.var.deps.now());
+      await waitUntil(c, runErasureJob(c.env, c.var.deps.fetch, jobId, c.var.deps.now()));
+    }
+    return;
+  }
   const plan = cs.metadata?.plan === "pro" || cs.metadata?.plan === "team" ? cs.metadata.plan : null;
   const paid = cs.payment_status === "paid" || cs.payment_status === "no_payment_required";
   await setEntitlement(c, account.id, ts, {
