@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { processErasureJobs } from "../src/lib/erasure";
+import { MAX_ERASURE_ATTEMPTS, processErasureJobs } from "../src/lib/erasure";
+import { signStripePayload } from "../src/lib/stripe";
 import { createHarness, json, T0, type Harness } from "./helpers/harness";
 
 const tables = ["users", "accounts", "oauth_identities", "sessions", "desktop_devices", "device_auth_requests"] as const;
@@ -8,11 +9,13 @@ describe("account export and deletion", () => {
   let h: Harness;
   let brain: { revoke: unknown[]; erase: unknown[]; eraseStatus: number };
   let stripeDeletes: string[];
+  let stripeStatus: number;
 
   beforeEach(async () => {
     h = await createHarness();
     brain = { revoke: [], erase: [], eraseStatus: 200 };
     stripeDeletes = [];
+    stripeStatus = 200;
     h.mock.on("https://brain.test/v1/devices/revoke", (_u, init) => {
       brain.revoke.push(JSON.parse(String(init?.body)));
       return json({ revoked: true });
@@ -23,6 +26,7 @@ describe("account export and deletion", () => {
     });
     h.mock.on("https://api.stripe.com/v1/customers/", (u, init) => {
       stripeDeletes.push(`${init?.method} ${u.pathname}`);
+      if (stripeStatus >= 300) return json({ error: { message: "down" } }, stripeStatus);
       return json({ id: u.pathname.split("/").pop(), deleted: true });
     });
   });
@@ -133,5 +137,87 @@ describe("account export and deletion", () => {
     expect(html).toContain('action="/api/v1/account/delete"');
     expect(html).toContain('name="confirm_email"');
     expect(html).toContain("https://tamma.dev/privacy");
+  });
+
+  const jobs = () => h.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM erasure_jobs")!.n;
+
+  it("retries when tamma-brain does not have the erase endpoint yet (404)", async () => {
+    const { jar, csrf } = await h.login("brain404@example.com");
+    brain.eraseStatus = 404;
+    await h.postJson("/api/v1/account/delete", { confirm_email: "brain404@example.com" }, { jar, csrf });
+    expect(h.db.get("SELECT brain_done, last_error FROM erasure_jobs")).toEqual({ brain_done: 0, last_error: "brain" });
+    brain.eraseStatus = 200;
+    await processErasureJobs(h.env, h.mock.fetch, T0 + 3_600_000);
+    expect(jobs()).toBe(0);
+  });
+
+  it("retries a failed Stripe delete without repeating the brain step", async () => {
+    const { jar, csrf, userId, accountId } = await h.login("stripe5xx@example.com");
+    seed(userId, accountId);
+    stripeStatus = 500;
+    await h.postJson("/api/v1/account/delete", { confirm_email: "stripe5xx@example.com" }, { jar, csrf });
+    expect(h.db.get("SELECT brain_done, stripe_done, last_error FROM erasure_jobs")).toEqual({ brain_done: 1, stripe_done: 0, last_error: "stripe_500" });
+    stripeStatus = 200;
+    await processErasureJobs(h.env, h.mock.fetch, T0 + 3_600_000);
+    expect(jobs()).toBe(0);
+    expect(brain.erase).toHaveLength(1);
+    expect(stripeDeletes).toHaveLength(2);
+  });
+
+  it("a stuck job is retried daily and does not starve newer jobs", async () => {
+    brain.eraseStatus = 503;
+    const insert = h.db.raw.prepare(
+      "INSERT INTO erasure_jobs (id, tenant_id, seat_id, device_ids, attempts, created_at, updated_at) VALUES (?, 't', 's', '[]', ?, ?, ?)",
+    );
+    for (let i = 0; i < 100; i++) insert.run(`old${i}`, MAX_ERASURE_ATTEMPTS, T0 - 1000, T0 - 1000);
+    insert.run("fresh", 0, T0, T0);
+    await processErasureJobs(h.env, h.mock.fetch, T0 + 3_600_000);
+    // Stuck jobs tried within the last day are skipped; the fresh one runs.
+    expect(h.db.get<{ attempts: number }>("SELECT attempts FROM erasure_jobs WHERE id = 'fresh'")!.attempts).toBe(1);
+    expect(h.db.get<{ attempts: number }>("SELECT attempts FROM erasure_jobs WHERE id = 'old0'")!.attempts).toBe(MAX_ERASURE_ATTEMPTS);
+    // A day later they are retried again.
+    await processErasureJobs(h.env, h.mock.fetch, T0 + 25 * 3_600_000);
+    expect(h.db.get<{ attempts: number }>("SELECT attempts FROM erasure_jobs WHERE id = 'old0'")!.attempts).toBe(MAX_ERASURE_ATTEMPTS + 1);
+  });
+
+  it("a double submit is harmless", async () => {
+    const { jar, csrf } = await h.login("twice@example.com");
+    const first = await h.postJson("/api/v1/account/delete", { confirm_email: "twice@example.com" }, { jar, csrf });
+    expect(first.status).toBe(200);
+    const second = await h.postJson("/api/v1/account/delete", { confirm_email: "twice@example.com" }, { jar, csrf });
+    expect(second.status).toBe(401);
+    expect(jobs()).toBe(0);
+  });
+
+  it("deletes the Stripe customer when checkout completes after the account was deleted", async () => {
+    const { jar, csrf, accountId } = await h.login("late@example.com");
+    await h.postJson("/api/v1/account/delete", { confirm_email: "late@example.com" }, { jar, csrf });
+    const raw = JSON.stringify({
+      id: "evt_late",
+      type: "checkout.session.completed",
+      data: { object: { client_reference_id: accountId, customer: "cus_late", subscription: "sub_late", payment_status: "paid", metadata: { account_id: accountId, plan: "pro" } } },
+    });
+    const sig = await signStripePayload(raw, h.env.STRIPE_WEBHOOK_SECRET!, Math.floor(h.clock.now / 1000));
+    const res = await h.request("/api/v1/billing/stripe/webhook", { method: "POST", body: raw, headers: { "content-type": "application/json", "stripe-signature": sig } });
+    expect(res.status).toBe(200);
+    expect(stripeDeletes).toContain("DELETE /v1/customers/cus_late");
+    expect(brain.erase).toHaveLength(1); // only the original deletion
+    expect(jobs()).toBe(0);
+  });
+
+  it("an admin can export and delete a person's data by email after verifying them", async () => {
+    const admin = await createHarness({ ADMIN_EMAILS: "ops@example.com" });
+    admin.mock.on("https://brain.test/", () => json({ ok: true }));
+    const person = await admin.login("person@example.com");
+    const ops = await admin.login("ops@example.com");
+    expect((await admin.postJson("/api/v1/admin/privacy/export", { email: "person@example.com" }, { jar: person.jar, csrf: person.csrf })).status).toBe(403);
+    const exp = await admin.postJson("/api/v1/admin/privacy/export", { email: "Person@Example.com" }, { jar: ops.jar, csrf: ops.csrf });
+    expect(exp.status).toBe(200);
+    expect(((await exp.json()) as { user: { email: string } }).user.email).toBe("person@example.com");
+    expect((await admin.postJson("/api/v1/admin/privacy/delete", { email: "person@example.com", confirm_email: "x@example.com" }, { jar: ops.jar, csrf: ops.csrf })).status).toBe(400);
+    const del = await admin.postJson("/api/v1/admin/privacy/delete", { email: "person@example.com", confirm_email: "person@example.com" }, { jar: ops.jar, csrf: ops.csrf });
+    expect(await del.json()).toEqual({ deleted: true });
+    expect(admin.db.get("SELECT 1 AS x FROM users WHERE email = 'person@example.com'")).toBeUndefined();
+    expect(admin.db.get("SELECT 1 AS x FROM users WHERE email = 'ops@example.com'")).toBeDefined();
   });
 });

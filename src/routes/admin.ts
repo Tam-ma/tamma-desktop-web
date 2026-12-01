@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import type { AppEnv, Ctx } from "../context";
 import { isSeatTier, type SeatTier } from "../env";
 import { isAdminSession } from "../lib/admin";
+import { buildAccountExport, deleteAccount, findSubjectByEmail } from "../lib/erasure";
 import {
   brainActivatePack,
   brainDrainCell,
@@ -328,4 +329,33 @@ adminApiRoutes.post("/devices/:deviceId/revoke", async (c) => {
     deviceId: row.device_id,
   });
   return form ? c.redirect("/admin?ok=device_revoked", 303) : c.json({ revoked: true, brain_notified: brainNotified });
+});
+
+// --- Operator-handled privacy requests -------------------------------------
+// For a request that arrives by email (see the wiki "Privacy" page): after
+// verifying the person, an admin exports or deletes their data by email.
+
+adminApiRoutes.post("/privacy/export", async (c) => {
+  c.header("Cache-Control", "no-store");
+  const r = await requireAdminPost(c);
+  if (r instanceof Response) return r;
+  const email = typeof r.body["email"] === "string" ? r.body["email"] : "";
+  const subject = email ? await findSubjectByEmail(c.env, email) : null;
+  if (!subject) return apiError(c, 404, "not_found");
+  const data = await buildAccountExport(c, subject);
+  c.header("Content-Disposition", 'attachment; filename="tamma-desktop-account.json"');
+  return c.json(data, 200);
+});
+
+adminApiRoutes.post("/privacy/delete", async (c) => {
+  const r = await requireAdminPost(c);
+  if (r instanceof Response) return r;
+  const email = typeof r.body["email"] === "string" ? r.body["email"].trim().toLowerCase() : "";
+  const confirm = typeof r.body["confirm_email"] === "string" ? r.body["confirm_email"].trim().toLowerCase() : "";
+  if (!email || email !== confirm) return apiError(c, 400, "confirm_email_mismatch");
+  const subject = await findSubjectByEmail(c.env, email);
+  if (!subject) return apiError(c, 404, "not_found");
+  if (subject.userId === c.var.session?.userId) return apiError(c, 400, "use_account_page");
+  await deleteAccount(c, subject);
+  return c.json({ deleted: true }, 200);
 });

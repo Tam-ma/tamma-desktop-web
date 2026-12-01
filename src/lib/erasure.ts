@@ -17,8 +17,24 @@ import { brainEraseSeat, notifyBrainRevoke } from "./brain";
 import { randomId } from "./crypto";
 import { StripeError, stripeDelete } from "./stripe";
 
-/** Give up retrying (and log loudly) after this many hourly attempts (~7 days). */
+/** After this many hourly attempts (~7 days) a job is retried daily and logged as stuck each time. */
 export const MAX_ERASURE_ATTEMPTS = 168;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** The person whose data is exported or deleted: the signed-in user, or one an operator looked up. */
+export type ErasureSubject = Pick<SessionUser, "userId" | "accountId" | "email" | "seatTier">;
+
+/** Look a person up by email for an operator-handled privacy request. */
+export async function findSubjectByEmail(env: Env, email: string): Promise<ErasureSubject | null> {
+  const row = await env.DB.prepare(
+    `SELECT u.id AS user_id, u.email AS email, a.id AS account_id, a.seat_tier AS seat_tier
+       FROM users u JOIN accounts a ON a.owner_user_id = u.id
+      WHERE u.email = ? LIMIT 1`,
+  )
+    .bind(email.trim().toLowerCase())
+    .first<{ user_id: string; email: string; account_id: string; seat_tier: SessionUser["seatTier"] }>();
+  return row ? { userId: row.user_id, accountId: row.account_id, email: row.email, seatTier: row.seat_tier } : null;
+}
 
 export interface AccountExport {
   format: "tamma-desktop-account-export";
@@ -43,7 +59,7 @@ export interface AccountExport {
 const iso = (ms: number | null | undefined): string | null => (typeof ms === "number" ? new Date(ms).toISOString() : null);
 
 /** Everything this service holds about the signed-in person, as JSON. Never includes hashes, tokens or secrets. */
-export async function buildAccountExport(c: Ctx, s: SessionUser): Promise<AccountExport> {
+export async function buildAccountExport(c: Ctx, s: ErasureSubject): Promise<AccountExport> {
   const db = c.env.DB;
   const user = await db
     .prepare("SELECT id, email, email_verified_at, display_name, avatar_url, created_at, updated_at FROM users WHERE id = ?")
@@ -114,7 +130,7 @@ export async function buildAccountExport(c: Ctx, s: SessionUser): Promise<Accoun
  * Delete the signed-in person's account now. D1 data is gone when this
  * returns; tamma-brain and Stripe clean-up is queued and attempted at once.
  */
-export async function deleteAccount(c: Ctx, s: SessionUser): Promise<void> {
+export async function deleteAccount(c: Ctx, s: ErasureSubject): Promise<void> {
   const db = c.env.DB;
   const now = c.var.deps.now();
   const { results: devices } = await db
@@ -165,6 +181,7 @@ export async function runErasureJob(env: Env, fetchImpl: typeof fetch, jobId: st
   let stripeDone = job.stripe_done === 1;
   const errors: string[] = [];
 
+  if (!brainDone && (!job.tenant_id || !job.seat_id)) brainDone = true;
   if (!brainDone) {
     let deviceIds: string[] = [];
     try {
@@ -205,13 +222,38 @@ export async function runErasureJob(env: Env, fetchImpl: typeof fetch, jobId: st
     .bind(brainDone ? 1 : 0, stripeDone ? 1 : 0, attempts, errors.join(","), now, job.id)
     .run();
   if (attempts >= MAX_ERASURE_ATTEMPTS) {
-    console.error(`ERASURE.JOB.STUCK job=${job.id} attempts=${attempts} errors=${errors.join(",")} — needs an operator`);
+    console.error(`ERASURE.JOB.STUCK job=${job.id} attempts=${attempts} errors=${errors.join(",")}: needs an operator (retried daily)`);
   }
   return false;
 }
 
-/** Hourly: retry every pending erasure job. */
+/**
+ * Queue deletion of a Stripe customer whose account no longer exists (e.g. a
+ * checkout that completed after the account was deleted).
+ */
+export async function enqueueStripeCustomerErasure(env: Env, customerId: string, now: number): Promise<string> {
+  const id = randomId("erase");
+  await env.DB.prepare(
+    `INSERT INTO erasure_jobs (id, tenant_id, seat_id, device_ids, stripe_customer_id, brain_done, created_at, updated_at)
+     VALUES (?, '', '', '[]', ?, 1, ?, ?)`,
+  )
+    .bind(id, customerId, now, now)
+    .run();
+  return id;
+}
+
+/**
+ * Hourly: retry pending erasure jobs, least recently tried first, so a job
+ * that keeps failing never starves newer ones. After MAX_ERASURE_ATTEMPTS a
+ * job is retried once a day (and logged as stuck each time) instead of hourly.
+ */
 export async function processErasureJobs(env: Env, fetchImpl: typeof fetch, now: number): Promise<void> {
-  const { results } = await env.DB.prepare("SELECT id FROM erasure_jobs ORDER BY created_at LIMIT 100").all<{ id: string }>();
+  const { results } = await env.DB.prepare(
+    `SELECT id FROM erasure_jobs
+      WHERE attempts < ? OR updated_at <= ?
+      ORDER BY updated_at LIMIT 100`,
+  )
+    .bind(MAX_ERASURE_ATTEMPTS, now - DAY_MS)
+    .all<{ id: string }>();
   for (const r of results) await runErasureJob(env, fetchImpl, r.id, now);
 }

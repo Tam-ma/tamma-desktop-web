@@ -4,7 +4,8 @@
  */
 import { Hono } from "hono";
 import type { AppEnv, Ctx } from "../context";
-import { origin } from "../context";
+import { origin, waitUntil } from "../context";
+import { enqueueStripeCustomerErasure, runErasureJob } from "../lib/erasure";
 import type { Env, SeatTier } from "../env";
 import { apiError, isFormRequest, readFields } from "../lib/http";
 import { csrfOk } from "../lib/session";
@@ -222,7 +223,15 @@ async function handleCheckoutCompleted(
   const accountId = cs.client_reference_id ?? cs.metadata?.account_id;
   if (cs.client_reference_id && cs.metadata?.account_id && cs.client_reference_id !== cs.metadata.account_id) return;
   const account = await findAccount(c, accountId, null);
-  if (!account) return;
+  if (!account) {
+    // The account was deleted before Stripe finished checkout: delete the
+    // customer Stripe just created (it holds the person's email).
+    if (typeof accountId === "string" && accountId.length > 0 && typeof cs.customer === "string" && cs.customer.length > 0) {
+      const jobId = await enqueueStripeCustomerErasure(c.env, cs.customer, c.var.deps.now());
+      await waitUntil(c, runErasureJob(c.env, c.var.deps.fetch, jobId, c.var.deps.now()));
+    }
+    return;
+  }
   const plan = cs.metadata?.plan === "pro" || cs.metadata?.plan === "team" ? cs.metadata.plan : null;
   const paid = cs.payment_status === "paid" || cs.payment_status === "no_payment_required";
   await setEntitlement(c, account.id, ts, {
