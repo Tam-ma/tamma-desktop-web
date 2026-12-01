@@ -14,6 +14,11 @@ on:
         options:
           - production
           - staging
+      brain_erase_check:
+        description: "Fail the run unless a synthetic seat erase comes back logged (proves TAMMA_BRAIN_URL reaches the tamma-brain router)"
+        required: false
+        default: false
+        type: boolean
 
 permissions: {}
 
@@ -174,3 +179,17 @@ jobs:
             });
             process.exit(res.status ?? 1);
           '
+
+      # Proves the TAMMA_BRAIN_URL the Worker now uses reaches the tamma-brain
+      # router with its erasure log: one synthetic seat erase must come back
+      # with `logged: true`. Warns on every deploy; fails only when asked
+      # (brain_erase_check), so desktop-web can still deploy before the router
+      # is live. Account-deletion jobs stay pending until the router logs erases.
+      - name: Check that seat erases are logged by tamma-brain
+        if: steps.creds.outputs.ready == 'true'
+        env:
+          TAMMA_BRAIN_URL: ${{ secrets.TAMMA_BRAIN_URL }}
+          TAMMA_BRAIN_ADMIN_TOKEN: ${{ secrets.TAMMA_BRAIN_ADMIN_TOKEN }}
+          STRICT: ${{ inputs.brain_erase_check && 'true' || 'false' }}
+        run: |
+          if [ "$STRICT" = "true" ]; then node scripts/brain-erase-smoke.mjs --strict; else node scripts/brain-erase-smoke.mjs; fi
