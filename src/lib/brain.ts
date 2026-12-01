@@ -199,8 +199,15 @@ export async function notifyBrainRevoke(
 /**
  * Erase everything tamma-brain holds for a seat (account deletion): the
  * gateway's device keys and the Tamma AI Lite seat storage. Resolves to:
- *   - `done`: erased, or tamma-brain isn't configured (so it holds nothing);
- *   - `retry`: brain unreachable / error / endpoint not deployed yet.
+ *   - `done`: erased and recorded in the erasure log, or tamma-brain isn't
+ *     configured (so it holds nothing);
+ *   - `retry`: brain unreachable / error / endpoint not deployed yet, or the
+ *     reply lacks `logged: true`.
+ *
+ * Only the tamma-brain router writes the erasure log (replayed after a backup
+ * restore) and only it adds `logged: true`. A reply without it came straight
+ * from the gateway with the route off, so the erase could be undone by a
+ * restore: keep the job pending until the router logs it.
  */
 export async function brainEraseSeat(
   env: Env,
@@ -211,7 +218,12 @@ export async function brainEraseSeat(
     tenant_id: target.tenantId,
     seat_id: target.seatId,
   });
-  if (res.ok) return "done";
+  if (res.ok) {
+    const logged = (res.data as { logged?: unknown } | undefined)?.logged === true;
+    if (logged) return "done";
+    console.error("tamma-brain seat erase was not logged (router route off?); will retry");
+    return "retry";
+  }
   if (res.reason === "unconfigured") {
     // Without tamma-brain configured there is nothing to erase there. In
     // production that would mean the secrets were removed: say so loudly.

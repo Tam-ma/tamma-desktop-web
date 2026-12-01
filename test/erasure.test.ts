@@ -24,7 +24,7 @@ describe("account export and deletion", () => {
     });
     h.mock.on("https://brain.test/v1/seats/erase", (_u, init) => {
       brain.erase.push(JSON.parse(String(init?.body)));
-      return json({ erased: brain.eraseStatus < 300 }, brain.eraseStatus);
+      return json(brain.eraseStatus < 300 ? { erased: true, logged: true } : { erased: false }, brain.eraseStatus);
     });
     h.mock.on("https://api.stripe.com/v1/customers/", (u, init) => {
       stripeDeletes.push(`${init?.method} ${u.pathname}`);
@@ -309,12 +309,17 @@ describe("account export and deletion", () => {
 describe("brainEraseSeat", () => {
   const target = { tenantId: "t1", seatId: "s1" };
   const ok204: typeof fetch = async () => new Response(null, { status: 204 });
-  it("treats a 2xx with an empty body as done", async () => {
-    const env = { TAMMA_BRAIN_URL: "https://brain.test/", TAMMA_BRAIN_ADMIN_TOKEN: "t" } as unknown as Env;
-    expect(await brainEraseSeat(env, ok204, target)).toBe("done");
+  const env = { TAMMA_BRAIN_URL: "https://brain.test/", TAMMA_BRAIN_ADMIN_TOKEN: "t" } as unknown as Env;
+  const reply = (body: unknown): typeof fetch => async () => Response.json(body);
+  it("is done only when the router says the erase was logged", async () => {
+    expect(await brainEraseSeat(env, reply({ erased: true, logged: true }), target)).toBe("done");
+  });
+  it("retries a 2xx without logged: true (gateway reached directly, so a restore could undo it)", async () => {
+    expect(await brainEraseSeat(env, reply({ erased: true }), target)).toBe("retry");
+    expect(await brainEraseSeat(env, reply({ erased: true, logged: "true" }), target)).toBe("retry");
+    expect(await brainEraseSeat(env, ok204, target)).toBe("retry");
   });
   it("retries a 2xx whose body is not JSON (it may come from the wrong host)", async () => {
-    const env = { TAMMA_BRAIN_URL: "https://brain.test/", TAMMA_BRAIN_ADMIN_TOKEN: "t" } as unknown as Env;
     const okHtml: typeof fetch = async () => new Response("<html>parked</html>", { status: 200 });
     expect(await brainEraseSeat(env, okHtml, target)).toBe("retry");
   });
