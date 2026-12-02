@@ -11,6 +11,7 @@
  *     keys + the Tamma AI Lite Durable Object);
  *   - Stripe: delete the customer (cancels its subscriptions).
  */
+import { loadDoc, type ActionLevelsDoc } from "./action-levels";
 import { waitUntil, type Ctx, type SessionUser } from "../context";
 import type { Env } from "../env";
 import { brainEraseSeat, notifyBrainRevoke } from "./brain";
@@ -58,6 +59,11 @@ export interface AccountExport {
   /** Sign-in links sent to your email, kept until a day after they expire (only their times; the link is never stored, only a hash). */
   sign_in_links: Array<{ created_at: string; expires_at: string; used_at: string | null }>;
   active_sessions: number;
+  /** Your action-level overrides, MCP tool labels and tutorial completion, with every change you made. */
+  action_levels: {
+    document: ActionLevelsDoc;
+    history: Array<{ revision: number; kind: string; subject: string; old_value: string | null; new_value: string | null; set_on: string; device_id: string | null; created_at: string }>;
+  };
   notes: string[];
 }
 
@@ -96,6 +102,13 @@ export async function buildAccountExport(c: Ctx, s: ErasureSubject): Promise<Acc
     )
     .bind(s.userId)
     .all<{ device_id: string; label: string | null; key_thumbprint: string; last_seen_at: number | null; created_at: number; revoked_at: number | null }>();
+  const actionLevels = await loadDoc(db, s.accountId);
+  const { results: actionLevelEvents } = await db
+    .prepare(
+      "SELECT revision, kind, subject, old_value, new_value, set_on, device_id, created_at FROM action_level_events WHERE account_id = ? ORDER BY created_at, revision",
+    )
+    .bind(s.accountId)
+    .all<{ revision: number; kind: string; subject: string; old_value: string | null; new_value: string | null; set_on: string; device_id: string | null; created_at: number }>();
   const sessions = await db
     .prepare("SELECT COUNT(*) AS n FROM sessions WHERE user_id = ? AND expires_at > ?")
     .bind(s.userId, c.var.deps.now())
@@ -143,6 +156,10 @@ export async function buildAccountExport(c: Ctx, s: ErasureSubject): Promise<Acc
     })),
     sign_in_links: links.map((l) => ({ created_at: iso(l.created_at) ?? "", expires_at: iso(l.expires_at) ?? "", used_at: iso(l.consumed_at) })),
     active_sessions: sessions?.n ?? 0,
+    action_levels: {
+      document: actionLevels,
+      history: actionLevelEvents.map((e) => ({ ...e, created_at: iso(e.created_at) ?? "" })),
+    },
     notes: [
       "Payment details are held by Stripe, not by Tamma. Use 'Manage billing' to see invoices.",
       "Tamma AI only receives run metadata from Tamma Desktop (never code), keeps it for at most 48 hours, and is cleared when the account is deleted. It is not stored here.",

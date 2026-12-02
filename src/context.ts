@@ -25,6 +25,8 @@ export interface SessionUser {
   stripeCustomerId: string | null;
   subscriptionStatus: string | null;
   currentPeriodEnd: number | null;
+  /** When the person last proved they are present (email link or verified Google re-login), ms; null if never in this session. */
+  freshAuthAt: number | null;
 }
 
 export type AppEnv = {

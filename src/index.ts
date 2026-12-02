@@ -4,6 +4,7 @@ import type { AppEnv, Deps } from "./context";
 import type { Env } from "./env";
 import { processErasureJobs } from "./lib/erasure";
 import { loadSession } from "./lib/session";
+import { actionLevelApiRoutes, actionLevelPageRoutes } from "./routes/action-levels";
 import { adminApiRoutes, adminPageRoutes } from "./routes/admin";
 import { meRoutes, wellKnownRoutes } from "./routes/api";
 import { authRoutes } from "./routes/auth";
@@ -63,9 +64,11 @@ export function createApp(overrides: Partial<Deps> = {}) {
   app.route("/auth", authRoutes);
   app.route("/api/v1", meRoutes);
   app.route("/api/v1", deviceRoutes);
+  app.route("/api/v1", actionLevelApiRoutes);
   app.route("/api/v1/billing", billingRoutes);
   app.route("/api/v1/admin", adminApiRoutes);
   app.route("/", adminPageRoutes);
+  app.route("/", actionLevelPageRoutes);
   app.route("/", pageRoutes);
 
   app.notFound((c) => {
@@ -91,6 +94,8 @@ export async function cleanupExpired(env: Env, now = Date.now()): Promise<void> 
     env.DB.prepare("DELETE FROM magic_links WHERE expires_at <= ?").bind(now - day),
     env.DB.prepare("DELETE FROM oauth_states WHERE expires_at <= ?").bind(now),
     env.DB.prepare("DELETE FROM device_auth_requests WHERE expires_at <= ?").bind(now - day),
+    env.DB.prepare("DELETE FROM action_level_confirmations WHERE expires_at <= ?").bind(now - day),
+    env.DB.prepare("DELETE FROM device_proof_jtis WHERE expires_at <= ?").bind(now),
   ]);
 }
 

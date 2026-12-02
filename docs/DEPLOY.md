@@ -156,3 +156,11 @@ production.
   ```
 - Corrections (GDPR Art. 16) have no endpoint. Fix the row with `wrangler d1 execute` and record it in the request register.
 - The Stripe webhook deletes a customer when a checkout finishes for an account that no longer exists. It only acts on sessions this app created (`client_reference_id` equal to `metadata.account_id`, `metadata.plan` `pro` or `team`, `mode=subscription`), but keep this Stripe account dedicated to Tamma Desktop anyway.
+
+## Action levels
+
+- Migration `0003_action_levels.sql` adds the per-account action-levels document, its audit events, the Desktop confirmation requests and the used device-proof ids. Migration `0004_session_fresh_auth.sql` adds a nullable `sessions.fresh_auth_at` (when the person last proved they are present; used for fresh sign-in). The deploy workflow applies both before the Worker is deployed. They only add tables and a nullable column, so the Worker before this change keeps working against the migrated database. Existing sessions start as not fresh.
+- Fresh sign-in with Google fetches Google's signing keys from `https://www.googleapis.com/oauth2/v3/certs` on each Google sign-in.
+- No new secrets or settings. The contract for Tamma Desktop is [ACTION-LEVELS.md](ACTION-LEVELS.md).
+- When the action matrix changes, regenerate `src/lib/action-matrix.gen.ts` with `scripts/gen-action-matrix.py` (see ACTION-LEVELS.md) and deploy.
+

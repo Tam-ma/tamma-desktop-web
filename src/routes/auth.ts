@@ -7,7 +7,9 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import type { AppEnv, Ctx } from "../context";
 import { origin } from "../context";
 import { b64urlEncode, ctEqual, randomToken, sha256, sha256B64url, utf8 } from "../lib/crypto";
+import { FRESH_SIGN_IN_WINDOW_MS } from "../lib/action-levels";
 import { senderFromEnv } from "../lib/email";
+import { googleFreshAuthAt } from "../lib/google-id-token";
 import { isFormRequest, readFields, str } from "../lib/http";
 import { createSession, csrfOk, destroySession, secureCookieOptions } from "../lib/session";
 import { upsertUser } from "../lib/users";
@@ -29,6 +31,8 @@ interface ProviderProfile {
   email: string;
   displayName: string | null;
   avatarUrl: string | null;
+  /** When the person actively signed in, if the provider proves it was recent (Google `auth_time`); else null. */
+  freshAuthAt: number | null;
 }
 
 class OAuthError extends Error {
@@ -94,6 +98,8 @@ async function githubProfile(c: Ctx, code: string, verifier: string): Promise<Pr
     email,
     displayName: (user.name || user.login || null)?.slice(0, 120) ?? null,
     avatarUrl: safeHttpsUrl(user.avatar_url),
+    // GitHub can't be asked to re-check the person, so it is never a fresh sign-in.
+    freshAuthAt: null,
   };
 }
 
@@ -112,7 +118,7 @@ async function googleProfile(c: Ctx, code: string, verifier: string): Promise<Pr
       code_verifier: verifier,
     }),
   });
-  const tok = (await tokenRes.json().catch(() => ({}))) as { access_token?: string };
+  const tok = (await tokenRes.json().catch(() => ({}))) as { access_token?: string; id_token?: unknown };
   if (!tokenRes.ok || typeof tok.access_token !== "string") throw new OAuthError("error.oauth");
   const infoRes = await f("https://openidconnect.googleapis.com/v1/userinfo", {
     headers: { Authorization: `Bearer ${tok.access_token}`, Accept: "application/json" },
@@ -134,6 +140,14 @@ async function googleProfile(c: Ctx, code: string, verifier: string): Promise<Pr
     email,
     displayName: info.name?.slice(0, 120) ?? null,
     avatarUrl: safeHttpsUrl(info.picture),
+    freshAuthAt: await googleFreshAuthAt({
+      idToken: tok.id_token,
+      clientId: creds.id,
+      sub: info.sub,
+      nowMs: c.var.deps.now(),
+      windowMs: FRESH_SIGN_IN_WINDOW_MS,
+      fetch: f,
+    }),
   };
 }
 
@@ -187,7 +201,8 @@ for (const provider of ["github", "google"] as const) {
             state,
             code_challenge: challenge,
             code_challenge_method: "S256",
-            prompt: "select_account",
+            // A fresh sign-in (`reauth=1`) makes Google ask for the password again.
+            ...(c.req.query("reauth") === "1" ? { prompt: "login", max_age: "0" } : { prompt: "select_account" }),
           });
     const base =
       provider === "github" ? "https://github.com/login/oauth/authorize" : "https://accounts.google.com/o/oauth2/v2/auth";
@@ -226,8 +241,9 @@ for (const provider of ["github", "google"] as const) {
       return errorPage(c, "error.oauth");
     }
     const now = c.var.deps.now();
-    const { userId, accountId } = await upsertUser(c.env.DB, { ...profile, provider }, now);
-    await createSession(c, userId, accountId);
+    const { freshAuthAt, ...identity } = profile;
+    const { userId, accountId } = await upsertUser(c.env.DB, { ...identity, provider }, now);
+    await createSession(c, userId, accountId, freshAuthAt);
     return c.redirect(safeRedirect(row.redirect_to), 302);
   });
 }
@@ -237,7 +253,11 @@ for (const provider of ["github", "google"] as const) {
 authRoutes.post("/magic-link/start", async (c) => {
   const form = isFormRequest(c);
   const fields = await readFields(c);
-  const email = normalizeEmail(fields?.email);
+  // A fresh sign-in (`reauth=1`) by email always goes to the signed-in
+  // person's own address, whatever was typed.
+  const reauth = str(fields?.reauth) === "1" && c.var.session !== null;
+  if (reauth && !csrfOk(c, c.var.session!, fields)) return form ? errorPage(c, "error.state", 403) : c.json({ error: "csrf" }, 403);
+  const email = reauth ? c.var.session!.email : normalizeEmail(fields?.email);
   if (!fields || !email) {
     return form ? c.redirect("/login?error=email", 303) : c.json({ error: "invalid_email" }, 400);
   }
@@ -266,7 +286,9 @@ authRoutes.post("/magic-link/start", async (c) => {
       return form ? errorPage(c, "error.oauth", 503) : c.json({ error: "email_delivery_failed" }, 503);
     }
   }
-  return form ? c.redirect(`/login?sent=1&next=${encodeURIComponent(redirectTo)}`, 303) : c.json({ ok: true });
+  return form
+    ? c.redirect(`/login?sent=1${reauth ? "&reauth=1" : ""}&next=${encodeURIComponent(redirectTo)}`, 303)
+    : c.json({ ok: true });
 });
 
 authRoutes.get("/magic-link/verify", async (c) => {
@@ -277,13 +299,15 @@ authRoutes.get("/magic-link/verify", async (c) => {
   const row = await c.env.DB.prepare(
     `UPDATE magic_links SET consumed_at = ?
       WHERE token_hash = ? AND consumed_at IS NULL AND expires_at > ?
-      RETURNING email, redirect_to`,
+      RETURNING email, redirect_to, created_at`,
   )
     .bind(now, await sha256B64url(token), now)
-    .first<{ email: string; redirect_to: string | null }>();
+    .first<{ email: string; redirect_to: string | null; created_at: number }>();
   if (!row) return errorPage(c, "error.magic");
   const { userId, accountId } = await upsertUser(c.env.DB, { email: row.email }, now);
-  await createSession(c, userId, accountId);
+  // Using a single-use link from the inbox proves the person is present: a fresh sign-in,
+  // dated from when the link was sent so an old unused link can't stretch the window.
+  await createSession(c, userId, accountId, Math.min(row.created_at, now));
   return c.redirect(safeRedirect(row.redirect_to), 302);
 });
 

@@ -30,8 +30,8 @@ class Statement implements DbStatement {
     const r = this.db.prepare(this.sql).run(...this.args());
     return { meta: { changes: Number(r.changes) } };
   }
-  runSync(): void {
-    this.db.prepare(this.sql).run(...this.args());
+  runSync(): number {
+    return Number(this.db.prepare(this.sql).run(...this.args()).changes);
   }
 }
 
@@ -48,16 +48,17 @@ export class TestD1 implements Db {
   prepare(sql: string): DbStatement {
     return new Statement(this.raw, sql);
   }
-  async batch(statements: DbStatement[]): Promise<unknown[]> {
+  async batch(statements: DbStatement[]): Promise<Array<{ success: true; meta: { changes: number } }>> {
+    const out: Array<{ success: true; meta: { changes: number } }> = [];
     this.raw.exec("BEGIN");
     try {
-      for (const s of statements) (s as Statement).runSync();
+      for (const s of statements) out.push({ success: true, meta: { changes: (s as Statement).runSync() } });
       this.raw.exec("COMMIT");
     } catch (e) {
       this.raw.exec("ROLLBACK");
       throw e;
     }
-    return statements.map(() => ({ success: true }));
+    return out;
   }
   /** Synchronous convenience for assertions. */
   get<T>(sql: string, ...params: SQLInputValue[]): T | undefined {
