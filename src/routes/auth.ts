@@ -187,7 +187,8 @@ for (const provider of ["github", "google"] as const) {
             state,
             code_challenge: challenge,
             code_challenge_method: "S256",
-            prompt: "select_account",
+            // A fresh sign-in (`reauth=1`) makes Google ask for the password again.
+            ...(c.req.query("reauth") === "1" ? { prompt: "login", max_age: "0" } : { prompt: "select_account" }),
           });
     const base =
       provider === "github" ? "https://github.com/login/oauth/authorize" : "https://accounts.google.com/o/oauth2/v2/auth";

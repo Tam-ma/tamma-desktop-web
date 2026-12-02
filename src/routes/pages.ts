@@ -1,6 +1,8 @@
 import { Hono } from "hono";
 import type { AppEnv } from "../context";
+import { loadDoc } from "../lib/action-levels";
 import { senderFromEnv } from "../lib/email";
+import type { ActionLevelsNotice } from "../views/action-levels";
 import { normalizeUserCode, safeRedirect } from "../lib/validate";
 import { AccountPage, DevicePage, HomePage, LoginPage, PricingPage, type DeviceRow } from "../views/pages";
 import { pageProps, renderPage } from "../views/render";
@@ -37,12 +39,15 @@ pageRoutes.get("/pricing", (c) => renderPage(c, PricingPage(pageProps(c))));
 
 pageRoutes.get("/login", (c) => {
   const next = safeRedirect(c.req.query("next"));
-  if (c.var.session) return c.redirect(next, 302);
+  // `reauth=1`: a signed-in person is asked to sign in again (fresh sign-in).
+  const reauth = c.req.query("reauth") === "1";
+  if (c.var.session && !reauth) return c.redirect(next, 302);
   return renderPage(
     c,
     LoginPage({
       ...pageProps(c),
       next,
+      reauth: reauth && c.var.session !== null,
       sent: c.req.query("sent") === "1",
       github: Boolean(c.env.GITHUB_CLIENT_ID && c.env.GITHUB_CLIENT_SECRET),
       google: Boolean(c.env.GOOGLE_CLIENT_ID && c.env.GOOGLE_CLIENT_SECRET),
@@ -90,5 +95,17 @@ pageRoutes.get("/account", async (c) => {
   )
     .bind(s.accountId)
     .all<DeviceRow>();
-  return renderPage(c, AccountPage({ ...pageProps(c), devices: results, deleteError: c.req.query("err") === "delete_confirm" }));
+  const al = c.req.query("al");
+  const notice: ActionLevelsNotice =
+    al === "saved" || al === "stale" || al === "locked" || al === "invalid" || al === "unchanged" ? al : null;
+  return renderPage(
+    c,
+    AccountPage({
+      ...pageProps(c),
+      devices: results,
+      deleteError: c.req.query("err") === "delete_confirm",
+      actionLevels: await loadDoc(c.env.DB, s.accountId),
+      actionLevelsNotice: notice,
+    }),
+  );
 });

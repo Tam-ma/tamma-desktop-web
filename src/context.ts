@@ -25,6 +25,8 @@ export interface SessionUser {
   stripeCustomerId: string | null;
   subscriptionStatus: string | null;
   currentPeriodEnd: number | null;
+  /** When this session was created, i.e. when the person last signed in (ms). */
+  createdAt: number;
 }
 
 export type AppEnv = {

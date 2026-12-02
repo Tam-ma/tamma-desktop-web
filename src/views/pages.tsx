@@ -2,6 +2,8 @@ import type { SeatTier } from "../env";
 import type { BrainAnalyticsSnapshot, BrainCellInfo, BrainErrorReason, BrainPackInfo } from "../lib/brain";
 import { t, type Locale, type MessageKey } from "./i18n";
 import { Layout, type PageProps } from "./layout";
+import type { ActionLevelsDoc } from "../lib/action-levels";
+import { ActionLevelsSection, type ActionLevelsNotice } from "./action-levels";
 
 const tierKey: Record<SeatTier, MessageKey> = {
   free: "plan.free",
@@ -191,14 +193,22 @@ export function PricingPage(props: PageProps) {
 
 // ---------------------------------------------------------------------------
 
-export function LoginPage(props: PageProps & { next: string; sent: boolean; github: boolean; google: boolean; email: boolean }) {
+export function LoginPage(
+  props: PageProps & { next: string; reauth?: boolean; sent: boolean; github: boolean; google: boolean; email: boolean },
+) {
   const tr = (k: MessageKey) => t(props.locale, k);
-  const q = `?redirect_to=${encodeURIComponent(props.next)}`;
+  const q = `?redirect_to=${encodeURIComponent(props.next)}${props.reauth ? "&reauth=1" : ""}`;
   return (
     <Layout {...props} title={tr("login.title")}>
       <section class="panel narrow">
         <h1>{tr("login.title")}</h1>
-        <p class="lead">{tr("login.lead")}</p>
+        {props.reauth ? (
+          <p class="notice" role="status">
+            To confirm it's you, sign in again with the same account. You'll come back to where you were.
+          </p>
+        ) : (
+          <p class="lead">{tr("login.lead")}</p>
+        )}
         {props.betaOn ? <p class="notice">{tr("beta.login")}</p> : null}
         {props.sent ? (
           <p class="notice" role="status">
@@ -337,7 +347,9 @@ export interface DeviceRow {
   created_at: number;
 }
 
-export function AccountPage(props: PageProps & { devices: DeviceRow[]; deleteError?: boolean }) {
+export function AccountPage(
+  props: PageProps & { devices: DeviceRow[]; deleteError?: boolean; actionLevels: ActionLevelsDoc; actionLevelsNotice: ActionLevelsNotice },
+) {
   const tr = (k: MessageKey) => t(props.locale, k);
   const s = props.session!;
   return (
@@ -403,6 +415,8 @@ export function AccountPage(props: PageProps & { devices: DeviceRow[]; deleteErr
           </ul>
         )}
       </section>
+
+      <ActionLevelsSection csrf={s.csrfToken} doc={props.actionLevels} notice={props.actionLevelsNotice} />
 
       <section class="panel" id="your-data">
         <h2>{tr("account.data")}</h2>

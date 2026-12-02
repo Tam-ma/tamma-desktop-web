@@ -131,7 +131,7 @@ section { margin-block: 32px; }
 .row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
 .row form { margin: 0; }
 label { font-weight: 550; font-size: 0.95rem; }
-input[type="email"], input[type="text"], input:not([type]) {
+input[type="email"], input[type="text"], input[type="number"], input:not([type]) {
   min-height: 44px; padding: 8px 12px; border-radius: 10px; border: 1px solid var(--line);
   background: var(--bg); color: var(--ink); font: inherit;
 }
@@ -230,6 +230,8 @@ input[type="email"], input[type="text"], input:not([type]) {
 .action-group form { margin: 0; }
 .admin-details { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 14px; }
 .admin-details summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+.level-form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; }
+.level-form input[type="number"] { width: 6.5em; }
 .form-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); margin-top: 12px; }
 .form-grid .field { display: flex; flex-direction: column; gap: 4px; }
 select {
