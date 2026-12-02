@@ -206,8 +206,11 @@ actionLevelApiRoutes.post("/action-levels/confirmations", async (c) => {
   // Keep expired requests for a day (like the hourly cleanup), so a device
   // polling one still hears "expired" rather than "not found".
   await c.env.DB.prepare("DELETE FROM action_level_confirmations WHERE expires_at <= ?").bind(now - 24 * 60 * 60 * 1000).run();
-  const pending = await c.env.DB.prepare("SELECT COUNT(*) AS n FROM action_level_confirmations WHERE account_id = ? AND status = 'pending'")
-    .bind(caller.accountId)
+  // Only requests still waiting count: expired ones are kept a day for polling but can't be answered.
+  const pending = await c.env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM action_level_confirmations WHERE account_id = ? AND status = 'pending' AND expires_at > ?",
+  )
+    .bind(caller.accountId, now)
     .first<{ n: number }>();
   if ((pending?.n ?? 0) >= MAX_PENDING_CONFIRMATIONS) return apiError(c, 429, "too_many_pending");
 

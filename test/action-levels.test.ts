@@ -599,6 +599,21 @@ describe("action levels: review follow-ups", () => {
     expect(poll.body).toEqual({ status: "expired" });
   });
 
+  it("expired requests don't count toward the pending limit", async () => {
+    for (let i = 0; i < 5; i++) {
+      const r = await deviceCall(h, a.device, "POST", "/api/v1/action-levels/confirmations", {
+        base_revision: 0,
+        document: doc([{ id: "git.push", level: 40 - i }]),
+      });
+      expect(r.res.status).toBe(200);
+    }
+    const full = await deviceCall(h, a.device, "POST", "/api/v1/action-levels/confirmations", { base_revision: 0, document: doc([{ id: "git.push", level: 20 }]) });
+    expect(full.res.status).toBe(429);
+    h.clock.now += 11 * 60 * 1000;
+    const after = await deviceCall(h, a.device, "POST", "/api/v1/action-levels/confirmations", { base_revision: 0, document: doc([{ id: "git.push", level: 20 }]) });
+    expect(after.res.status).toBe(200);
+  });
+
   it("only the person whose device asked can answer the request", async () => {
     const created = await deviceCall(h, a.device, "POST", "/api/v1/action-levels/confirmations", {
       base_revision: 0,
@@ -754,7 +769,10 @@ describe("fresh sign-in", () => {
     expect(h.email.sent.slice(before).map((m) => m.to)).toEqual(["alice@example.com"]);
 
     const link = new URL(h.email.sent.at(-1)!.link);
+    const sentAt = h.clock.now;
+    // Clicked 5 minutes later: the fresh window starts when the link was sent, not when it was used.
+    h.clock.now += 5 * 60 * 1000;
     expect((await h.request(link.pathname + link.search, { jar: a.jar })).status).toBe(302);
-    expect(session(h, "alice@example.com")!.fresh_auth_at).toBe(h.clock.now);
+    expect(session(h, "alice@example.com")!.fresh_auth_at).toBe(sentAt);
   });
 });

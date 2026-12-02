@@ -28,7 +28,7 @@ CREATE TABLE action_level_events (
   user_id     TEXT NOT NULL,
   revision    INTEGER NOT NULL,                 -- the revision this change produced
   kind        TEXT NOT NULL CHECK (kind IN ('override', 'mcp_label', 'tutorial')),
-  subject     TEXT NOT NULL,                    -- action id, "server/tool", or "tutorial"
+  subject     TEXT NOT NULL,                    -- action id, JSON ["server","tool","pin"], or "tutorial"
   old_value   TEXT,                             -- previous level / label / tutorial version; null = none
   new_value   TEXT,                             -- new level / label / tutorial version; null = removed
   set_on      TEXT NOT NULL CHECK (set_on IN ('web', 'desktop')),

@@ -296,7 +296,7 @@ knows. Locked actions are shown as locked with no form.
 
 Every accepted change to an entry writes a row to `action_level_events`. The row holds
 the account, the person, the new revision, the kind (`override`, `mcp_label` or
-`tutorial`), the subject (action id, `server/tool` or `tutorial`), the old and new
+`tutorial`), the subject (action id, the JSON array `["<server>","<tool>","<pin>"]` or `tutorial`), the old and new
 value (`null` means none or removed), `web` or `desktop`, the device id, whether a
 fresh sign-in was used, and the time. The person's data export
 (`/api/v1/account/export`) includes the document and this history. Deleting the

@@ -68,7 +68,7 @@ export async function googleFreshAuthAt(opts: {
 
   let keys: Jwk[];
   try {
-    const res = await opts.fetch(GOOGLE_JWKS_URL, { headers: { Accept: "application/json" } });
+    const res = await opts.fetch(GOOGLE_JWKS_URL, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(5000) });
     if (!res.ok) return null;
     const body = (await res.json()) as { keys?: unknown };
     if (!Array.isArray(body.keys)) return null;

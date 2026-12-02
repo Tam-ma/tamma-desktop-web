@@ -299,14 +299,15 @@ authRoutes.get("/magic-link/verify", async (c) => {
   const row = await c.env.DB.prepare(
     `UPDATE magic_links SET consumed_at = ?
       WHERE token_hash = ? AND consumed_at IS NULL AND expires_at > ?
-      RETURNING email, redirect_to`,
+      RETURNING email, redirect_to, created_at`,
   )
     .bind(now, await sha256B64url(token), now)
-    .first<{ email: string; redirect_to: string | null }>();
+    .first<{ email: string; redirect_to: string | null; created_at: number }>();
   if (!row) return errorPage(c, "error.magic");
   const { userId, accountId } = await upsertUser(c.env.DB, { email: row.email }, now);
-  // Using a single-use link from the inbox proves the person is present: a fresh sign-in.
-  await createSession(c, userId, accountId, now);
+  // Using a single-use link from the inbox proves the person is present: a fresh sign-in,
+  // dated from when the link was sent so an old unused link can't stretch the window.
+  await createSession(c, userId, accountId, Math.min(row.created_at, now));
   return c.redirect(safeRedirect(row.redirect_to), 302);
 });
 
