@@ -2,7 +2,7 @@ import { webcrypto } from "node:crypto";
 import { beforeEach, describe, expect, it } from "vitest";
 import { b64urlEncode, b64urlJson, sha256, sha256B64url, utf8 } from "../src/lib/crypto";
 import { FRESH_SIGN_IN_WINDOW_MS } from "../src/lib/action-levels";
-import { createHarness, json, type CookieJar, type Harness } from "./helpers/harness";
+import { CookieJar, createHarness, json, type Harness } from "./helpers/harness";
 
 const ACK = "always-ask-warning/1";
 const LOCKED = ["governance.change", "fs.write.agent_permissions", "account.credentials.change"];
@@ -83,13 +83,14 @@ const doc = (override: unknown[] = [], extra: Record<string, unknown> = {}) => (
 const put = (h: Harness, d: Device, base: number, document: unknown, extra: Record<string, unknown> = {}) =>
   deviceCall(h, d, "PUT", "/api/v1/action-levels", { base_revision: base, document, ...extra });
 
-/** Ask for a confirmation, approve it in the browser, return the token. */
+/** Ask for a confirmation, approve it in the browser, return the token (and the confirm page as the person saw it). */
 async function confirmInBrowser(h: Harness, p: Person, base: number, document: unknown) {
   const created = await deviceCall(h, p.device, "POST", "/api/v1/action-levels/confirmations", { base_revision: base, document });
   expect(created.res.status).toBe(200);
   const ref = new URL(created.body.verification_uri_complete as string).searchParams.get("ref")!;
+  const page = await (await h.request(`/action-levels/confirm?ref=${ref}`, { jar: p.jar })).text();
   const approve = await h.postJson("/api/v1/action-levels/confirm/approve", { ref }, { jar: p.jar, csrf: p.csrf });
-  return { token: created.body.confirmation_token as string, ref, created: created.body, approve };
+  return { token: created.body.confirmation_token as string, ref, created: created.body, approve, page };
 }
 
 const events = (h: Harness, accountId: string) =>
@@ -221,7 +222,7 @@ describe("action levels: device sync, R1 person-only writes, fresh sign-in", () 
   it("refuses a loosening write that has no confirmation from the person (seat token and device key are not enough)", async () => {
     for (const d of [
       doc([{ id: "git.push", level: 40 }]),
-      doc([], { mcp_label: [{ server: "acme-crm", tool: "sync", label: "reads" }] }),
+      doc([], { mcp_label: [{ server: "acme-crm", tool: "sync", pin: "sha256:aa", label: "reads" }] }),
       doc([], { tutorial: { version: 1, tick_ai_mistakes: true, tick_default_level: true, tick_turn_on: true, chosen_level: 75 } }),
     ]) {
       const { res, body } = await put(h, a.device, 0, d);
@@ -444,5 +445,316 @@ describe("action levels: device sync, R1 person-only writes, fresh sign-in", () 
     const exp = (await (await h.request("/api/v1/account/export", { jar: a.jar })).json()) as Record<string, any>;
     expect(exp.action_levels.document.override[0].id).toBe("git.push");
     expect(exp.action_levels.history).toEqual([expect.objectContaining({ subject: "git.push", new_value: "80", set_on: "desktop" })]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Review follow-ups (PR #22).
+
+const session = (h: Harness, email: string) =>
+  h.db.get<{ fresh_auth_at: number | null }>(
+    "SELECT s.fresh_auth_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE u.email = ? ORDER BY s.created_at DESC, s.rowid DESC LIMIT 1",
+    email,
+  );
+
+const PIN = "sha256:pin-one";
+const label = (server: string, tool: string, l: string, pin = PIN) => ({ server, tool, pin, label: l });
+
+describe("action levels: review follow-ups", () => {
+  let h: Harness;
+  let a: Person;
+
+  beforeEach(async () => {
+    h = await createHarness();
+    h.mock.on("https://brain.test/", () => json({ ok: true, logged: true }));
+    a = await enrol(h, "alice@example.com", "alice-mac");
+  });
+
+  it("removing an override for an unknown id counts as loosening and needs a fresh sign-in", async () => {
+    // Making a newer-matrix action always ask is tightening.
+    expect((await put(h, a.device, 0, doc([{ id: "future.rocket.launch", level: 101 }], { matrix_version: 3 }))).res.status).toBe(200);
+    // Removing it may drop it to any shipped level, so it is treated as going down to 1.
+    const removed = await put(h, a.device, 1, doc([], { matrix_version: 3 }));
+    expect(removed.res.status).toBe(403);
+    expect(removed.body).toEqual({ error: "confirmation_required", needs_fresh_sign_in: true });
+    const c = await confirmInBrowser(h, a, 1, doc([], { matrix_version: 3 }));
+    expect(c.created.needs_fresh_sign_in).toBe(true);
+    // The confirm page warns that the action is new to this website.
+    expect(c.page).toContain("Some of these actions are new.");
+    expect(c.approve.status).toBe(200);
+    const done = await put(h, a.device, 1, doc([], { matrix_version: 3 }), { confirmation_token: c.token });
+    expect(done.res.status).toBe(200);
+    expect(events(h, a.accountId).at(-1)).toMatchObject({ subject: "future.rocket.launch", old_value: "101", new_value: null, fresh_auth: 1 });
+  });
+
+  it("lowering an always-ask action further (95 → 1) needs a fresh sign-in; raising it does not", async () => {
+    const at95 = doc([{ id: "deploy.production", level: 95, acknowledged: ACK }]);
+    const c1 = await confirmInBrowser(h, a, 0, at95);
+    expect((await put(h, a.device, 0, at95, { confirmation_token: c1.token })).res.status).toBe(200);
+
+    h.clock.now += FRESH_SIGN_IN_WINDOW_MS + 60_000;
+    const at1 = doc([{ id: "deploy.production", level: 1, acknowledged: ACK }]);
+    const c2 = await confirmInBrowser(h, a, 1, at1);
+    expect(c2.created.needs_fresh_sign_in).toBe(true);
+    expect(await c2.approve.json()).toEqual({ error: "fresh_sign_in_required" });
+    const web = await h.postJson(
+      "/api/v1/action-levels/web/set",
+      { revision: 1, id: "deploy.production", level: 1, acknowledged: ACK, confirmed: true },
+      { jar: a.jar, csrf: a.csrf },
+    );
+    expect(await web.json()).toMatchObject({ error: "fresh_sign_in_required" });
+
+    // Raising it (95 → 100) only tightens: no confirmation, no fresh sign-in, on a device or the web.
+    expect((await put(h, a.device, 1, doc([{ id: "deploy.production", level: 100, acknowledged: ACK }]))).res.status).toBe(200);
+    const webUp = await h.postJson("/api/v1/action-levels/web/set", { revision: 2, id: "deploy.production", level: 100 }, { jar: a.jar, csrf: a.csrf });
+    expect(await webUp.json()).toMatchObject({ result: "unchanged" });
+  });
+
+  it("the always-ask warning replaces the 'levels below' one, and shows only for entries that loosen", async () => {
+    const res = await h.postJson("/api/v1/action-levels/web/set", { revision: 0, id: "deploy.production", level: 50 }, { jar: a.jar, csrf: a.csrf });
+    expect(await res.json()).toMatchObject({ error: "acknowledgement_required", warnings: ["always_ask"] });
+
+    const at50 = doc([{ id: "deploy.production", level: 50, acknowledged: ACK }]);
+    const c1 = await confirmInBrowser(h, a, 0, at50);
+    expect((await put(h, a.device, 0, at50, { confirmation_token: c1.token })).res.status).toBe(200);
+    // Raise deploy.production and lower git.push in one change: only git.push warns.
+    const mixed = doc([{ id: "deploy.production", level: 90, acknowledged: ACK }, { id: "git.push", level: 40 }]);
+    const created = await deviceCall(h, a.device, "POST", "/api/v1/action-levels/confirmations", { base_revision: 1, document: mixed });
+    const ref = new URL(created.body.verification_uri_complete as string).searchParams.get("ref");
+    const page = await (await h.request(`/action-levels/confirm?ref=${ref}`, { jar: a.jar })).text();
+    expect(page).not.toContain("Tamma always asks before this action.");
+    expect(page).toContain("20 levels below");
+  });
+
+  it("MCP labels: keyed on server + tool + pin, '/' can't collide, and loosening needs a confirmation", async () => {
+    expect((await put(h, a.device, 0, doc([], { mcp_label: [{ server: "acme", tool: "t", label: "reads" }] }))).body).toEqual({
+      error: "invalid_mcp_label",
+      detail: "pin is required",
+    });
+
+    // Unlabelled → "can delete things" is looser than unclassified.
+    const first = doc([], { mcp_label: [label("@acme/crm", "read_item", "deletes")] });
+    expect((await put(h, a.device, 0, first)).body.error).toBe("confirmation_required");
+    const c = await confirmInBrowser(h, a, 0, first);
+    expect(c.page).toContain("MCP tool read_item on @acme/crm: from &quot;no label&quot; to &quot;can delete things&quot;");
+    expect((await put(h, a.device, 0, first, { confirmation_token: c.token })).res.status).toBe(200);
+
+    // "can delete things" → "only reads" loosens.
+    expect((await put(h, a.device, 1, doc([], { mcp_label: [label("@acme/crm", "read_item", "reads")] }))).body.error).toBe("confirmation_required");
+    // Moving the label to ("@acme", "crm/read_item") is a different tool, not a rename.
+    const swapped = await put(h, a.device, 1, doc([], { mcp_label: [label("@acme", "crm/read_item", "deletes")] }));
+    expect(swapped.body.error).toBe("confirmation_required");
+    // The same tool with a new pin is a different tool too.
+    expect((await put(h, a.device, 1, doc([], { mcp_label: [label("@acme/crm", "read_item", "deletes", "sha256:pin-two")] }))).body.error).toBe(
+      "confirmation_required",
+    );
+    // Both "/" spellings can be stored side by side (no false duplicate).
+    const both = doc([], { mcp_label: [label("@acme/crm", "read_item", "deletes"), label("@acme", "crm/read_item", "deletes")] });
+    const cb = await confirmInBrowser(h, a, 1, both);
+    const stored = await put(h, a.device, 1, both, { confirmation_token: cb.token });
+    expect(stored.res.status).toBe(200);
+    expect(stored.body.document.mcp_label).toHaveLength(2);
+    // Removing a label only makes Tamma ask more.
+    const removed = await put(h, a.device, 2, doc([], { mcp_label: [label("@acme", "crm/read_item", "deletes")] }));
+    expect(removed.res.status).toBe(200);
+    expect(events(h, a.accountId).at(-1)).toMatchObject({ kind: "mcp_label", subject: JSON.stringify(["@acme/crm", "read_item", PIN]), new_value: null });
+  });
+
+  it("a used confirmation can't be replayed on a later PUT", async () => {
+    const d = doc([{ id: "git.push", level: 40 }]);
+    const c = await confirmInBrowser(h, a, 0, d);
+    expect((await put(h, a.device, 0, d, { confirmation_token: c.token })).res.status).toBe(200);
+    const again = await put(h, a.device, 1, doc([{ id: "git.push", level: 40 }, { id: "git.commit", level: 10 }]), { confirmation_token: c.token });
+    expect(again.res.status).toBe(403);
+    expect(again.body.error).toBe("confirmation_used");
+  });
+
+  it("a committed write is reported as saved even if another write lands right after it", async () => {
+    const d = doc([{ id: "git.push", level: 40 }]);
+    const c = await confirmInBrowser(h, a, 0, d);
+    const batch = h.db.batch.bind(h.db);
+    h.db.batch = async (stmts) => {
+      const out = await batch(stmts);
+      // Another device's write commits before this request finishes.
+      h.db.raw.prepare("UPDATE action_level_docs SET revision = revision + 1, write_id = 'other' WHERE account_id = ?").run(a.accountId);
+      return out;
+    };
+    const done = await put(h, a.device, 0, d, { confirmation_token: c.token });
+    h.db.batch = batch;
+    expect(done.res.status).toBe(200);
+    expect(done.body).toMatchObject({ changed: true, revision: 1 });
+    const poll = await deviceCall(h, a.device, "POST", "/api/v1/action-levels/confirmations/poll", { confirmation_token: c.token });
+    expect(poll.body.status).toBe("used");
+  });
+
+  it("an expired confirmation polls as expired, not as not found", async () => {
+    const created = await deviceCall(h, a.device, "POST", "/api/v1/action-levels/confirmations", {
+      base_revision: 0,
+      document: doc([{ id: "git.push", level: 40 }]),
+    });
+    h.clock.now += 11 * 60 * 1000;
+    // A new request runs the cleanup; the expired one is kept for a day.
+    await deviceCall(h, a.device, "POST", "/api/v1/action-levels/confirmations", { base_revision: 0, document: doc([{ id: "git.push", level: 30 }]) });
+    const poll = await deviceCall(h, a.device, "POST", "/api/v1/action-levels/confirmations/poll", { confirmation_token: created.body.confirmation_token });
+    expect(poll.body).toEqual({ status: "expired" });
+  });
+
+  it("only the person whose device asked can answer the request", async () => {
+    const created = await deviceCall(h, a.device, "POST", "/api/v1/action-levels/confirmations", {
+      base_revision: 0,
+      document: doc([{ id: "git.push", level: 40 }]),
+    });
+    const ref = new URL(created.body.verification_uri_complete as string).searchParams.get("ref");
+    h.db.raw.prepare("UPDATE action_level_confirmations SET user_id = 'usr_someone_else'").run();
+    expect((await h.postJson("/api/v1/action-levels/confirm/approve", { ref }, { jar: a.jar, csrf: a.csrf })).status).toBe(404);
+  });
+
+  it("accepts a whole document larger than the default 16 KB body cap", async () => {
+    const many = Array.from({ length: 400 }, (_, i) => ({ id: `future.action.number${String(i).padStart(4, "0")}`, level: 101 }));
+    const { res, body } = await put(h, a.device, 0, doc(many, { matrix_version: 3 }));
+    expect(JSON.stringify({ base_revision: 0, document: doc(many) }).length).toBeGreaterThan(16 * 1024);
+    expect(res.status).toBe(200);
+    expect(body.document.override).toHaveLength(400);
+  });
+
+  it("the confirm and review pages can't be framed and aren't cached", async () => {
+    const created = await deviceCall(h, a.device, "POST", "/api/v1/action-levels/confirmations", {
+      base_revision: 0,
+      document: doc([{ id: "git.push", level: 40 }]),
+    });
+    const ref = new URL(created.body.verification_uri_complete as string).searchParams.get("ref");
+    for (const path of [`/action-levels/confirm?ref=${ref}`, "/account/action-levels/review?id=git.push&level=30&revision=0"]) {
+      const res = await h.request(path, { jar: a.jar });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("x-frame-options")).toBe("DENY");
+      expect(res.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+      expect(res.headers.get("content-security-policy")).toContain("form-action 'self'");
+    }
+  });
+
+  it("deleting the account deletes the document, its history and pending confirmations", async () => {
+    expect((await put(h, a.device, 0, doc([{ id: "git.push", level: 80 }]))).res.status).toBe(200);
+    await deviceCall(h, a.device, "POST", "/api/v1/action-levels/confirmations", { base_revision: 1, document: doc([{ id: "git.push", level: 40 }]) });
+    const count = (table: string) => h.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table} WHERE account_id = ?`, a.accountId)!.n;
+    expect([count("action_level_docs"), count("action_level_events"), count("action_level_confirmations")]).toEqual([1, 1, 1]);
+    const res = await h.postJson("/api/v1/account/delete", { confirm_email: "alice@example.com" }, { jar: a.jar, csrf: a.csrf });
+    expect(res.status).toBe(200);
+    expect([count("action_level_docs"), count("action_level_events"), count("action_level_confirmations")]).toEqual([0, 0, 0]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Fresh sign-in: only an email link or a verified recent Google login counts.
+
+async function googleKey(kid: string) {
+  const pair = (await crypto.subtle.generateKey(
+    { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    true,
+    ["sign", "verify"],
+  )) as unknown as webcrypto.CryptoKeyPair;
+  const jwk = await crypto.subtle.exportKey("jwk", pair.publicKey);
+  return {
+    jwk: { kid, kty: "RSA", alg: "RS256", use: "sig", n: jwk.n, e: jwk.e },
+    async sign(claims: Record<string, unknown>, headerKid = kid) {
+      const head = b64urlJson({ alg: "RS256", kid: headerKid, typ: "JWT" });
+      const body = b64urlJson(claims);
+      const sig = new Uint8Array(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", pair.privateKey, utf8(`${head}.${body}`)));
+      return `${head}.${body}.${b64urlEncode(sig)}`;
+    },
+  };
+}
+
+describe("fresh sign-in", () => {
+  let h: Harness;
+  beforeEach(async () => {
+    h = await createHarness();
+  });
+
+  async function googleSignIn(idToken: string | undefined, reauth = false) {
+    h.mock
+      .on("https://oauth2.googleapis.com/token", () => json({ access_token: "ya29", ...(idToken ? { id_token: idToken } : {}) }))
+      .on("https://openidconnect.googleapis.com/v1/userinfo", () => json({ sub: "1098", email: "ada@example.org", email_verified: true, name: "Ada" }));
+    const jar = new CookieJar();
+    const start = await h.request(`/auth/google/start?redirect_to=%2Faccount${reauth ? "&reauth=1" : ""}`, { jar });
+    const loc = new URL(start.headers.get("location")!);
+    const res = await h.request(`/auth/google/callback?code=c&state=${loc.searchParams.get("state")}`, { jar });
+    expect(res.status).toBe(302);
+    return { loc, fresh: session(h, "ada@example.org")!.fresh_auth_at };
+  }
+
+  it("Google: a fresh sign-in needs a verified id_token with a recent auth_time", async () => {
+    const key = await googleKey("kid-1");
+    const other = await googleKey("kid-1");
+    h.mock.on("https://www.googleapis.com/oauth2/v3/certs", () => json({ keys: [key.jwk] }));
+    const nowS = Math.floor(h.clock.now / 1000);
+    const claims = { iss: "https://accounts.google.com", aud: "g-client", sub: "1098", iat: nowS, exp: nowS + 3600, auth_time: nowS - 30 };
+
+    // The re-auth link asks Google for the password again.
+    const good = await googleSignIn(await key.sign(claims), true);
+    expect(good.loc.searchParams.get("prompt")).toBe("login");
+    expect(good.loc.searchParams.get("max_age")).toBe("0");
+    expect(good.fresh).toBe((nowS - 30) * 1000);
+
+    // Picking an account Google is already signed in to (old auth_time) is not fresh.
+    const plain = await googleSignIn(await key.sign({ ...claims, auth_time: nowS - 3600 }));
+    expect(plain.loc.searchParams.get("prompt")).toBe("select_account");
+    expect(plain.fresh).toBeNull();
+
+    for (const bad of [
+      await key.sign({ ...claims, aud: "someone-else" }),
+      await key.sign({ ...claims, sub: "9999" }),
+      await key.sign({ ...claims, iss: "https://evil.example" }),
+      await key.sign({ ...claims, exp: nowS - 3600 }),
+      await key.sign({ iss: claims.iss, aud: claims.aud, sub: claims.sub, iat: nowS, exp: nowS + 3600 }), // no auth_time
+      await other.sign(claims), // not signed by Google's key
+      undefined,
+    ]) {
+      expect((await googleSignIn(bad, true)).fresh).toBeNull();
+    }
+  });
+
+  it("GitHub never gives a fresh sign-in, and isn't offered for one", async () => {
+    h.mock
+      .on("https://github.com/login/oauth/access_token", () => json({ access_token: "gho_test" }))
+      .on("https://api.github.com/user/emails", () => json([{ email: "octo@example.com", primary: true, verified: true }]))
+      .on("https://api.github.com/user", () => json({ id: 4242, login: "octo" }));
+    const jar = new CookieJar();
+    const start = await h.request("/auth/github/start?redirect_to=%2Faccount&reauth=1", { jar });
+    const state = new URL(start.headers.get("location")!).searchParams.get("state");
+    expect((await h.request(`/auth/github/callback?code=c&state=${state}`, { jar })).status).toBe(302);
+    expect(session(h, "octo@example.com")!.fresh_auth_at).toBeNull();
+
+    const page = await (await h.request("/login?reauth=1&next=%2Faccount", { jar })).text();
+    expect(page).not.toContain("/auth/github/start");
+    expect(page).toContain("/auth/google/start?redirect_to=%2Faccount&amp;reauth=1");
+    expect(page).toContain("Email me a sign-in link");
+    expect(page).toContain("octo@example.com");
+  });
+
+  it("email: the re-auth link goes to the person's own address and comes back without a loop", async () => {
+    const a = await h.login("alice@example.com");
+    expect(session(h, "alice@example.com")!.fresh_auth_at).toBe(h.clock.now);
+    h.clock.now += FRESH_SIGN_IN_WINDOW_MS + 60_000;
+
+    // Needs CSRF, since it acts for the signed-in person.
+    const noCsrf = await h.postForm("/auth/magic-link/start", { reauth: "1", redirect_to: "/account" }, { jar: a.jar });
+    expect(noCsrf.status).toBe(403);
+
+    const before = h.email.sent.length;
+    const res = await h.postForm(
+      "/auth/magic-link/start",
+      { csrf_token: a.csrf, reauth: "1", email: "mallory@example.com", redirect_to: "/account#action-levels" },
+      { jar: a.jar },
+    );
+    expect(res.status).toBe(303);
+    const loc = res.headers.get("location")!;
+    expect(loc).toBe("/login?sent=1&reauth=1&next=%2Faccount%23action-levels");
+    // The "check your email" page renders instead of bouncing back to `next`.
+    expect((await h.request(loc, { jar: a.jar })).status).toBe(200);
+    expect(h.email.sent.slice(before).map((m) => m.to)).toEqual(["alice@example.com"]);
+
+    const link = new URL(h.email.sent.at(-1)!.link);
+    expect((await h.request(link.pathname + link.search, { jar: a.jar })).status).toBe(302);
+    expect(session(h, "alice@example.com")!.fresh_auth_at).toBe(h.clock.now);
   });
 });

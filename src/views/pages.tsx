@@ -194,7 +194,16 @@ export function PricingPage(props: PageProps) {
 // ---------------------------------------------------------------------------
 
 export function LoginPage(
-  props: PageProps & { next: string; reauth?: boolean; sent: boolean; github: boolean; google: boolean; email: boolean },
+  props: PageProps & {
+    next: string;
+    /** A signed-in person is asked to sign in again (fresh sign-in): only Google or an email link to their own address. */
+    reauth?: boolean;
+    reauthEmail?: string;
+    sent: boolean;
+    github: boolean;
+    google: boolean;
+    email: boolean;
+  },
 ) {
   const tr = (k: MessageKey) => t(props.locale, k);
   const q = `?redirect_to=${encodeURIComponent(props.next)}${props.reauth ? "&reauth=1" : ""}`;
@@ -204,7 +213,8 @@ export function LoginPage(
         <h1>{tr("login.title")}</h1>
         {props.reauth ? (
           <p class="notice" role="status">
-            To confirm it's you, sign in again with the same account. You'll come back to where you were.
+            To confirm it's you, sign in again{props.google ? " with Google, or" : ""} with a link we email to{" "}
+            <span dir="ltr">{props.reauthEmail}</span>. You'll come back to where you were.
           </p>
         ) : (
           <p class="lead">{tr("login.lead")}</p>
@@ -216,7 +226,8 @@ export function LoginPage(
           </p>
         ) : null}
         <div class="stack">
-          {props.github ? (
+          {/* GitHub can't be asked to check the person again, so it isn't offered for a fresh sign-in. */}
+          {props.github && !props.reauth ? (
             <a class="btn block" href={`/auth/github/start${q}`}>
               {tr("login.github")}
             </a>
@@ -232,14 +243,25 @@ export function LoginPage(
             <p class="divider">
               <span>{tr("login.or")}</span>
             </p>
-            <form method="post" action="/auth/magic-link/start" class="stack">
-              <label for="email">{tr("login.email")}</label>
-              <input id="email" name="email" type="email" required autocomplete="email" maxlength={254} dir="ltr" />
-              <input type="hidden" name="redirect_to" value={props.next} />
-              <button class="btn primary block" type="submit">
-                {tr("login.magic")}
-              </button>
-            </form>
+            {props.reauth ? (
+              <form method="post" action="/auth/magic-link/start" class="stack">
+                <input type="hidden" name="csrf_token" value={props.session?.csrfToken ?? ""} />
+                <input type="hidden" name="reauth" value="1" />
+                <input type="hidden" name="redirect_to" value={props.next} />
+                <button class="btn primary block" type="submit">
+                  Email me a sign-in link
+                </button>
+              </form>
+            ) : (
+              <form method="post" action="/auth/magic-link/start" class="stack">
+                <label for="email">{tr("login.email")}</label>
+                <input id="email" name="email" type="email" required autocomplete="email" maxlength={254} dir="ltr" />
+                <input type="hidden" name="redirect_to" value={props.next} />
+                <button class="btn primary block" type="submit">
+                  {tr("login.magic")}
+                </button>
+              </form>
+            )}
           </>
         ) : null}
       </section>

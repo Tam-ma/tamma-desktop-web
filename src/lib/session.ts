@@ -30,7 +30,13 @@ export function secureCookieOptions(maxAgeSeconds: number) {
   return { httpOnly: true, secure: true, sameSite: "Lax" as const, path: "/", maxAge: maxAgeSeconds };
 }
 
-export async function createSession(c: Ctx, userId: string, accountId: string): Promise<void> {
+/**
+ * Start a session. `freshAuthAt` is when the person proved they are present
+ * (an email link, or a verified Google re-login); null for sign-ins that can
+ * reuse an old provider login (GitHub, a Google sign-in without a recent
+ * `auth_time`).
+ */
+export async function createSession(c: Ctx, userId: string, accountId: string, freshAuthAt: number | null = null): Promise<void> {
   const now = c.var.deps.now();
   const token = randomToken(32);
   const idHash = await hashSessionToken(c, token);
@@ -38,9 +44,9 @@ export async function createSession(c: Ctx, userId: string, accountId: string): 
   const previous = c.var.session;
   if (previous) await c.env.DB.prepare("DELETE FROM sessions WHERE id_hash = ?").bind(previous.idHash).run();
   await c.env.DB.prepare(
-    "INSERT INTO sessions (id_hash, user_id, account_id, csrf_token, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+    "INSERT INTO sessions (id_hash, user_id, account_id, csrf_token, expires_at, created_at, fresh_auth_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
   )
-    .bind(idHash, userId, accountId, randomToken(32), now + SESSION_TTL_MS, now)
+    .bind(idHash, userId, accountId, randomToken(32), now + SESSION_TTL_MS, now, freshAuthAt)
     .run();
   setCookie(c, SESSION_COOKIE, token, secureCookieOptions(SESSION_TTL_MS / 1000));
 }
@@ -58,7 +64,7 @@ interface SessionRow {
   stripe_customer_id: string | null;
   subscription_status: string | null;
   current_period_end: number | null;
-  created_at: number;
+  fresh_auth_at: number | null;
 }
 
 export async function loadSession(c: Ctx): Promise<SessionUser | null> {
@@ -66,7 +72,7 @@ export async function loadSession(c: Ctx): Promise<SessionUser | null> {
   if (!token || token.length !== 43) return null;
   const idHash = await hashSessionToken(c, token);
   const row = await c.env.DB.prepare(
-    `SELECT s.id_hash, s.csrf_token, s.user_id, s.account_id, s.created_at, u.email, u.display_name, u.avatar_url,
+    `SELECT s.id_hash, s.csrf_token, s.user_id, s.account_id, s.fresh_auth_at, u.email, u.display_name, u.avatar_url,
             a.seat_tier, a.tamma_ai_enabled, a.stripe_customer_id, a.subscription_status, a.current_period_end
        FROM sessions s
        JOIN users u ON u.id = s.user_id
@@ -89,13 +95,14 @@ export async function loadSession(c: Ctx): Promise<SessionUser | null> {
     stripeCustomerId: row.stripe_customer_id,
     subscriptionStatus: row.subscription_status,
     currentPeriodEnd: row.current_period_end,
-    createdAt: row.created_at,
+    freshAuthAt: row.fresh_auth_at,
   };
 }
 
-/** True if the person signed in within `windowMs` (a "fresh sign-in"). */
+/** True if the person proved they are present within `windowMs` (a "fresh sign-in"). Session age alone never counts. */
 export function isFreshSignIn(session: SessionUser, nowMs: number, windowMs: number): boolean {
-  return nowMs - session.createdAt <= windowMs && session.createdAt <= nowMs;
+  const at = session.freshAuthAt;
+  return at !== null && nowMs - at <= windowMs && at <= nowMs;
 }
 
 export async function destroySession(c: Ctx, idHash: string): Promise<void> {

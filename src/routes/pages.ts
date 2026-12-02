@@ -48,6 +48,7 @@ pageRoutes.get("/login", (c) => {
       ...pageProps(c),
       next,
       reauth: reauth && c.var.session !== null,
+      ...(reauth && c.var.session ? { reauthEmail: c.var.session.email } : {}),
       sent: c.req.query("sent") === "1",
       github: Boolean(c.env.GITHUB_CLIENT_ID && c.env.GITHUB_CLIENT_SECRET),
       google: Boolean(c.env.GOOGLE_CLIENT_ID && c.env.GOOGLE_CLIENT_SECRET),

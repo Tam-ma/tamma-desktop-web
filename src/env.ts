@@ -12,7 +12,8 @@ export interface DbStatement {
 
 export interface Db {
   prepare(sql: string): DbStatement;
-  batch(statements: DbStatement[]): Promise<unknown[]>;
+  /** Runs the statements in one transaction; each result carries `meta.changes` like D1's. */
+  batch(statements: DbStatement[]): Promise<Array<{ meta?: { changes?: number } }>>;
 }
 
 export interface AssetsFetcher {

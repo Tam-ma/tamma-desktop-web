@@ -14,11 +14,11 @@ const MAX_BODY_BYTES = 16 * 1024;
  * returns null on malformed input. Browser forms (no-JS progressive
  * enhancement) and JSON API clients share one handler.
  */
-export async function readFields(c: Context): Promise<Fields | null> {
+export async function readFields(c: Context, maxBytes = MAX_BODY_BYTES): Promise<Fields | null> {
   const len = Number(c.req.header("content-length") ?? "0");
-  if (len > MAX_BODY_BYTES) return null;
+  if (len > maxBytes) return null;
   const text = await c.req.text();
-  if (text.length > MAX_BODY_BYTES) return null;
+  if (text.length > maxBytes) return null;
   if (isFormRequest(c)) {
     const out: Fields = {};
     for (const [k, v] of new URLSearchParams(text)) out[k] = v;

@@ -39,6 +39,8 @@ export const MAX_LEVEL = 101;
 /** How recent a sign-in must be to make an always-ask action automatic (owner answer v2-9). */
 export const FRESH_SIGN_IN_WINDOW_MS = 10 * 60 * 1000;
 const MAX_ENTRIES = 1000;
+/** Largest device request body (PUT and confirmations send the whole document; 1000 entries of each kind fit). */
+export const MAX_DOC_BODY_BYTES = 1024 * 1024;
 const MAX_TEXT = 200;
 
 const actionsById = new Map(SHIPPED_MATRIX.actions.map((a) => [a.id, a]));
@@ -74,7 +76,8 @@ export interface OverrideEntry {
 export interface McpLabelEntry {
   server: string;
   tool: string;
-  pin?: string;
+  /** Hash of the tool's name, description and input schema; part of the key (a changed tool loses its label). */
+  pin: string;
   label: McpLabel;
   set_at: string;
   set_on: SetOn;
@@ -110,7 +113,7 @@ export interface ActionLevelsDoc {
 export interface ProposedDoc {
   matrix_version: number;
   override: Array<{ id: string; level: number; shipped_seen?: number; acknowledged?: string }>;
-  mcp_label: Array<{ server: string; tool: string; pin?: string; label: McpLabel }>;
+  mcp_label: Array<{ server: string; tool: string; pin: string; label: McpLabel }>;
   tutorial: Omit<TutorialRecord, "completed_at" | "set_on"> | null;
 }
 
@@ -206,16 +209,15 @@ export function validateProposal(raw: unknown, current: ActionLevelsDoc | null):
     if (item === null || typeof item !== "object") return { ok: false, err: { error: "invalid_mcp_label", detail: "entry must be an object" } };
     const l = item as Record<string, unknown>;
     if (!isText(l.server) || !isText(l.tool)) return { ok: false, err: { error: "invalid_mcp_label", detail: "server and tool are required" } };
-    if (l.pin !== undefined && !isText(l.pin, 128)) return { ok: false, err: { error: "invalid_mcp_label", detail: "pin must be text" } };
+    // The matrix keys a label on server identity + tool name + pin hash, so the pin is required.
+    if (!isText(l.pin, 128)) return { ok: false, err: { error: "invalid_mcp_label", detail: "pin is required" } };
     if (l.label !== "reads" && l.label !== "changes" && l.label !== "deletes") {
       return { ok: false, err: { error: "invalid_mcp_label", detail: "label must be reads, changes or deletes" } };
     }
-    const key = labelKey(l.server, l.tool);
+    const key = labelKey(l.server, l.tool, l.pin);
     if (seenLabels.has(key)) return { ok: false, err: { error: "duplicate_entry", id: key } };
     seenLabels.add(key);
-    const entry: ProposedDoc["mcp_label"][number] = { server: l.server, tool: l.tool, label: l.label };
-    if (l.pin !== undefined) entry.pin = l.pin as string;
-    out.mcp_label.push(entry);
+    out.mcp_label.push({ server: l.server, tool: l.tool, pin: l.pin, label: l.label });
   }
 
   if (r.tutorial !== undefined && r.tutorial !== null) {
@@ -232,8 +234,13 @@ export function validateProposal(raw: unknown, current: ActionLevelsDoc | null):
   return { ok: true, doc: out };
 }
 
-export function labelKey(server: string, tool: string): string {
-  return `${server}/${tool}`;
+/**
+ * The key of an MCP label: server identity + tool name + pin hash (matrix
+ * `[mcp.labels].key`). Encoded as a JSON array so no server or tool name can
+ * collide with another (both may contain "/").
+ */
+export function labelKey(server: string, tool: string, pin: string): string {
+  return JSON.stringify([server, tool, pin]);
 }
 
 // ---- diff -------------------------------------------------------------------
@@ -245,20 +252,27 @@ export interface Change {
   new: string | null;
   /** Makes something more automatic (a lower effective level, a looser label, or turning automation on). */
   loosens: boolean;
-  /** Makes an always-ask action automatic: needs a fresh sign-in. */
+  /** Lowers an always-ask (or unknown) action below always-ask: needs a fresh sign-in. */
   needsFresh: boolean;
+  /** Set for `mcp_label` changes. */
+  tool?: { server: string; tool: string; pin: string };
 }
 
 /**
  * The level that applies for an id given one override entry, as far as this
- * server can tell. An id this server's matrix doesn't know counts as
- * always-ask: a client's `shipped_seen` is never trusted to decide whether a
- * change loosens. An override that lowers a known always-ask action without
+ * server can tell. An override that lowers a known always-ask action without
  * the accepted warning is suspended (§10) and counts as always-ask.
+ *
+ * For an id this server's matrix doesn't know, a client's `shipped_seen` is
+ * never trusted. Its shipped level is taken at the worst case for the
+ * direction being judged: `missing` is what "no override" means here. Before
+ * a change it is always-ask (adding an override can only lower it); after a
+ * change it is the lowest level (removing an override may drop the action to
+ * any shipped level).
  */
-function effective(id: string, o: { level: number; acknowledged?: string } | undefined): number {
+function effective(id: string, o: { level: number; acknowledged?: string } | undefined, missing: number): number {
   const known = actionsById.get(id);
-  if (!known) return o ? o.level : ALWAYS_ASK;
+  if (!known) return o ? o.level : missing;
   if (!o) return known.level;
   if (known.level === ALWAYS_ASK && o.level < ALWAYS_ASK && !isAcceptedAcknowledgement(o.acknowledged)) return ALWAYS_ASK;
   return o.level;
@@ -273,28 +287,42 @@ export function diff(current: ActionLevelsDoc, next: ProposedDoc): Change[] {
     const a = cur.get(id);
     const b = nxt.get(id);
     if (a && b && a.level === b.level && a.acknowledged === b.acknowledged) continue;
-    const before = effective(id, a);
-    const after = effective(id, b);
+    const before = effective(id, a, ALWAYS_ASK);
+    const after = effective(id, b, MIN_LEVEL);
+    const known = actionsById.get(id);
+    const alwaysAskAction = !known || known.level === ALWAYS_ASK;
     changes.push({
       kind: "override",
       subject: id,
       old: a ? String(a.level) : null,
       new: b ? String(b.level) : null,
       loosens: after < before,
-      needsFresh: before >= ALWAYS_ASK && after < ALWAYS_ASK,
+      // Any lowering of an always-ask (or unknown) action that leaves it
+      // automatic, not only the first step off always-ask (owner answer v2-9).
+      needsFresh: alwaysAskAction && after < before && after < ALWAYS_ASK,
     });
   }
 
-  const curL = new Map(current.mcp_label.map((l) => [labelKey(l.server, l.tool), l]));
-  const nxtL = new Map(next.mcp_label.map((l) => [labelKey(l.server, l.tool), l]));
+  // A label is keyed on server + tool + pin; a different pin is a different
+  // tool. No label means unclassified, which is the strictest.
+  const curL = new Map(current.mcp_label.map((l) => [labelKey(l.server, l.tool, l.pin), l]));
+  const nxtL = new Map(next.mcp_label.map((l) => [labelKey(l.server, l.tool, l.pin), l]));
   for (const key of [...new Set([...curL.keys(), ...nxtL.keys()])].sort()) {
     const a = curL.get(key);
     const b = nxtL.get(key);
-    if (a && b && a.label === b.label && a.pin === b.pin) continue;
-    // A different pin is a different tool: treat as unlabelled before.
-    const before = a && (!b || a.pin === b.pin) ? LABEL_RANK[a.label] : Number.POSITIVE_INFINITY;
+    if (a && b && a.label === b.label) continue;
+    const before = a ? LABEL_RANK[a.label] : Number.POSITIVE_INFINITY;
     const after = b ? LABEL_RANK[b.label] : Number.POSITIVE_INFINITY;
-    changes.push({ kind: "mcp_label", subject: key, old: a?.label ?? null, new: b?.label ?? null, loosens: after < before, needsFresh: false });
+    const t = (a ?? b)!;
+    changes.push({
+      kind: "mcp_label",
+      subject: key,
+      old: a?.label ?? null,
+      new: b?.label ?? null,
+      loosens: after < before,
+      needsFresh: false,
+      tool: { server: t.server, tool: t.tool, pin: t.pin },
+    });
   }
 
   const ta = current.tutorial;
@@ -326,7 +354,8 @@ export function warningsFor(id: string, level: number): WarningKind[] {
   if (!a) return [];
   const out: WarningKind[] = [];
   if (a.level === ALWAYS_ASK && level < ALWAYS_ASK) out.push("always_ask");
-  if (level <= a.level - 20) out.push("big_drop");
+  // The always-ask warning already says it; "N levels below always-ask" adds nothing.
+  else if (level <= a.level - 20) out.push("big_drop");
   if (level < a.level && (a.flags.includes("secret") || a.flags.includes("destructive"))) out.push("sensitive");
   return out;
 }
@@ -342,8 +371,8 @@ export async function fingerprint(baseRevision: number, p: ProposedDoc): Promise
       .sort((a, b) => (a.id < b.id ? -1 : 1))
       .map((o) => [o.id, o.level, o.shipped_seen ?? null, o.acknowledged ?? null]),
     mcp_label: [...p.mcp_label]
-      .sort((a, b) => (labelKey(a.server, a.tool) < labelKey(b.server, b.tool) ? -1 : 1))
-      .map((l) => [l.server, l.tool, l.pin ?? null, l.label]),
+      .sort((a, b) => (labelKey(a.server, a.tool, a.pin) < labelKey(b.server, b.tool, b.pin) ? -1 : 1))
+      .map((l) => [l.server, l.tool, l.pin, l.label]),
     tutorial: p.tutorial ? [p.tutorial.version, p.tutorial.chosen_level] : null,
   };
   return sha256B64url(JSON.stringify(canonical));
@@ -390,7 +419,7 @@ export async function loadDoc(db: Db, accountId: string): Promise<ActionLevelsDo
 export function materialize(current: ActionLevelsDoc, p: ProposedDoc, setOn: SetOn, nowMs: number): ActionLevelsDoc {
   const at = iso(nowMs);
   const cur = new Map(current.override.map((o) => [o.id, o]));
-  const curL = new Map(current.mcp_label.map((l) => [labelKey(l.server, l.tool), l]));
+  const curL = new Map(current.mcp_label.map((l) => [labelKey(l.server, l.tool, l.pin), l]));
   const override = p.override.map((o): OverrideEntry => {
     const prev = cur.get(o.id);
     if (prev && prev.level === o.level && prev.acknowledged === o.acknowledged) return prev;
@@ -405,8 +434,8 @@ export function materialize(current: ActionLevelsDoc, p: ProposedDoc, setOn: Set
     return entry;
   });
   const mcp_label = p.mcp_label.map((l): McpLabelEntry => {
-    const prev = curL.get(labelKey(l.server, l.tool));
-    if (prev && prev.label === l.label && prev.pin === l.pin) return prev;
+    const prev = curL.get(labelKey(l.server, l.tool, l.pin));
+    if (prev && prev.label === l.label) return prev;
     return { ...l, set_at: at, set_on: setOn };
   });
   let tutorial: TutorialRecord | null = null;
@@ -500,9 +529,11 @@ export async function applyProposal(ctx: WriteContext, current: ActionLevelsDoc,
     ),
     ...(ctx.onWin ? [ctx.onWin(writeId)] : []),
   ];
-  await db.batch(stmts);
-  const after = await db.prepare("SELECT write_id FROM action_level_docs WHERE account_id = ?").bind(ctx.accountId).first<{ write_id: string | null }>();
-  return after?.write_id === writeId ? next : null;
+  // Success is decided inside the batch: the conditional UPDATE changed one
+  // row only if the revision still matched. Reading the row again afterwards
+  // could see a later writer and report this committed write as stale.
+  const results = await db.batch(stmts);
+  return (results[1]?.meta?.changes ?? 0) === 1 ? next : null;
 }
 
 /** Turn a stored document back into a proposal (for single-entry edits on the web). */
@@ -514,11 +545,7 @@ export function toProposal(doc: ActionLevelsDoc): ProposedDoc {
       if (o.acknowledged !== undefined) e.acknowledged = o.acknowledged;
       return e;
     }),
-    mcp_label: doc.mcp_label.map((l) => {
-      const e: ProposedDoc["mcp_label"][number] = { server: l.server, tool: l.tool, label: l.label };
-      if (l.pin !== undefined) e.pin = l.pin;
-      return e;
-    }),
+    mcp_label: doc.mcp_label.map((l) => ({ server: l.server, tool: l.tool, pin: l.pin, label: l.label })),
     tutorial: doc.tutorial
       ? {
           version: doc.tutorial.version,

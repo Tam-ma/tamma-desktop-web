@@ -36,6 +36,11 @@ const GROUP_NAMES: Record<string, string> = {
   secrets: "Secrets and credentials",
 };
 
+/** The plain phrase for an MCP tool label, as the desktop app asks it. */
+export function labelText(label: string | null): string {
+  return label === "reads" ? "only reads" : label === "changes" ? "changes things" : label === "deletes" ? "can delete things" : "no label";
+}
+
 export function levelText(level: number): string {
   return level >= ALWAYS_ASK ? "Always asks" : String(level);
 }
@@ -230,7 +235,7 @@ export function ActionLevelsSection(props: { csrf: string; doc: ActionLevelsDoc;
                 <code dir="ltr">
                   {l.server} / {l.tool}
                 </code>
-                : {l.label === "reads" ? "only reads" : l.label === "changes" ? "changes things" : "can delete things"}
+                : {labelText(l.label)}
               </li>
             ))}
           </ul>
@@ -273,6 +278,8 @@ export function ReviewChangePage(
     action: MatrixAction;
     level: number;
     revision: number;
+    /** The warnings for this change; empty when it only makes Tamma ask more. */
+    warnings: WarningKind[];
     acknowledgement: string;
     needsFresh: boolean;
     fresh: boolean;
@@ -282,7 +289,7 @@ export function ReviewChangePage(
 ) {
   const s = props.session!;
   const { action, level } = props;
-  const warnings = warningsFor(action.id, level);
+  const warnings = props.warnings;
   const alwaysAsk = warnings.includes("always_ask");
   return (
     <Layout {...props} title="Check this change">
@@ -308,7 +315,7 @@ export function ReviewChangePage(
         {props.needsFresh && !props.fresh ? (
           <>
             <p class="notice" role="status">
-              To make an always-ask action automatic, you need to have signed in within the last {props.freshMinutes} minutes.
+              To lower an action Tamma always asks about, you need to have signed in within the last {props.freshMinutes} minutes.
               Sign in again and you will come back to this page.
             </p>
             <div class="row">
@@ -361,7 +368,9 @@ function changeText(ch: Change): string {
     const to = ch.new === null ? tamma : levelText(Number(ch.new));
     return `${ch.subject}: from ${from} to ${to}`;
   }
-  if (ch.kind === "mcp_label") return `MCP tool ${ch.subject}: from ${ch.old ?? "no label"} to ${ch.new ?? "no label"}`;
+  if (ch.kind === "mcp_label" && ch.tool) {
+    return `MCP tool ${ch.tool.tool} on ${ch.tool.server}: from "${labelText(ch.old)}" to "${labelText(ch.new)}"`;
+  }
   return ch.new === null ? "Clear the finished tutorial" : `Finish the tutorial (${ch.new.replace(" at ", ", starting level ")})`;
 }
 
@@ -411,21 +420,28 @@ export function ConfirmDeviceChangePage(
                 <li>
                   <code dir="ltr">{changeText(ch)}</code>
                   {ch.loosens ? <span class="pill warn"> Tamma does more by itself</span> : null}
-                  {ch.needsFresh ? <span class="pill danger"> No longer always asks</span> : null}
+                  {ch.needsFresh ? <span class="pill danger"> Tamma normally always asks before this</span> : null}
                 </li>
               ))}
             </ul>
             {(props.changes ?? [])
-              .filter((ch) => ch.kind === "override" && ch.new !== null && shippedAction(ch.subject))
+              .filter((ch) => ch.kind === "override" && ch.loosens && ch.new !== null && shippedAction(ch.subject))
               .flatMap((ch) =>
                 warningsFor(ch.subject, Number(ch.new)).map((w) => (
                   <WarningText kind={w} action={shippedAction(ch.subject)!} level={Number(ch.new)} />
                 )),
               )}
+            {(props.changes ?? []).some((ch) => ch.kind === "override" && ch.loosens && !shippedAction(ch.subject)) ? (
+              <p class="notice warn" role="alert">
+                <strong>Some of these actions are new.</strong> They come from a newer version of Tamma Desktop, and this website
+                doesn't know yet how careful Tamma is with them. Treat them as actions Tamma always asks about: only confirm if you
+                know what each one does.
+              </p>
+            ) : null}
             {props.needsFresh && !props.fresh ? (
               <>
                 <p class="notice" role="status">
-                  This makes an always-ask action automatic, so you need to have signed in within the last {props.freshMinutes}{" "}
+                  This lowers an action Tamma always asks about, so you need to have signed in within the last {props.freshMinutes}{" "}
                   minutes. Sign in again and you will come back to this page.
                 </p>
                 <div class="row">

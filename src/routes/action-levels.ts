@@ -34,6 +34,7 @@ import {
   isAcceptedAcknowledgement,
   isLocked,
   loadDoc,
+  MAX_DOC_BODY_BYTES,
   shippedAction,
   shippedMatrix,
   toProposal,
@@ -98,7 +99,8 @@ async function readDeviceProposal(
   c: Ctx,
   caller: DeviceCaller,
 ): Promise<Response | { body: Fields; base: number; current: ActionLevelsDoc; proposal: ProposedDoc; changes: Change[] }> {
-  const body = await readFields(c);
+  // The whole document travels in the body, so this cap is larger than the default.
+  const body = await readFields(c, MAX_DOC_BODY_BYTES);
   if (!body || isFormRequest(c)) return apiError(c, 400, "invalid_request");
   const base = parseRevision(body.base_revision);
   if (base === null) return c.json({ error: "invalid_request", detail: "base_revision must be a non-negative integer" }, 400);
@@ -201,7 +203,9 @@ actionLevelApiRoutes.post("/action-levels/confirmations", async (c) => {
   if (!changes.some((ch) => ch.loosens)) return apiError(c, 400, "confirmation_not_needed");
 
   const now = c.var.deps.now();
-  await c.env.DB.prepare("DELETE FROM action_level_confirmations WHERE expires_at <= ?").bind(now).run();
+  // Keep expired requests for a day (like the hourly cleanup), so a device
+  // polling one still hears "expired" rather than "not found".
+  await c.env.DB.prepare("DELETE FROM action_level_confirmations WHERE expires_at <= ?").bind(now - 24 * 60 * 60 * 1000).run();
   const pending = await c.env.DB.prepare("SELECT COUNT(*) AS n FROM action_level_confirmations WHERE account_id = ? AND status = 'pending'")
     .bind(caller.accountId)
     .first<{ n: number }>();
@@ -284,18 +288,33 @@ actionLevelApiRoutes.post("/action-levels/web/set", async (c) => {
   const proposal = toProposal(current);
   proposal.override = proposal.override.filter((o) => o.id !== id);
   const ack = str(body?.acknowledged);
+  const prevAck = current.override.find((o) => o.id === id)?.acknowledged;
   if (level !== null) {
     const entry: ProposedDoc["override"][number] = { id, level, shipped_seen: action.level };
-    if (action.level === ALWAYS_ASK && level < ALWAYS_ASK && isAcceptedAcknowledgement(ack)) entry.acknowledged = ack;
+    if (action.level === ALWAYS_ASK && level < ALWAYS_ASK) {
+      // A fresh acceptance, or (for a change that only tightens) the one already given.
+      const keep = isAcceptedAcknowledgement(ack) ? ack : isAcceptedAcknowledgement(prevAck) ? prevAck : undefined;
+      if (keep !== undefined) entry.acknowledged = keep;
+    }
     proposal.override.push(entry);
   }
   const changes = diff(current, proposal);
   if (changes.length === 0) return done("unchanged");
 
-  // Warnings need a second confirmation; always-ask → automatic also needs
+  // Judge the change by the level the person asked for: without the accepted
+  // warning an always-ask override would be stored suspended, which must not
+  // make it look like it isn't loosening.
+  const intended = toProposal(current);
+  intended.override = proposal.override.map((o) =>
+    o.id === id && action.level === ALWAYS_ASK && o.level < ALWAYS_ASK ? { ...o, acknowledged: shippedMatrix().acknowledge } : o,
+  );
+  const intendedChanges = diff(current, intended);
+  // Warnings (and their second confirmation) apply only to a change that
+  // makes Tamma do more by itself. Lowering an always-ask action also needs
   // the accepted warning text and a fresh sign-in (owner answer v2-9).
-  const warnings = level === null ? [] : warningsFor(id, level);
-  const needsFresh = changes.some((ch) => ch.needsFresh);
+  const loosens = intendedChanges.some((ch) => ch.loosens);
+  const warnings = level === null || !loosens ? [] : warningsFor(id, level);
+  const needsFresh = intendedChanges.some((ch) => ch.needsFresh);
   const fresh = isFreshSignIn(s, c.var.deps.now(), FRESH_SIGN_IN_WINDOW_MS);
   const missing =
     warnings.includes("always_ask") && !isAcceptedAcknowledgement(ack)
@@ -326,13 +345,15 @@ actionLevelApiRoutes.post("/action-levels/web/set", async (c) => {
 
 // --- browser: answer a device's confirmation request ------------------------
 
-async function findConfirmation(c: Ctx, ref: unknown, accountId: string): Promise<ConfirmationRow | null> {
+async function findConfirmation(c: Ctx, ref: unknown, s: { accountId: string; userId: string }): Promise<ConfirmationRow | null> {
   if (!isOpaqueToken(ref, 43, 43)) return null;
   const row = await c.env.DB.prepare("SELECT * FROM action_level_confirmations WHERE ref_hash = ?")
     .bind(await sha256B64url(ref))
     .first<ConfirmationRow>();
-  // Another account's request is reported as not found.
-  if (!row || row.account_id !== accountId || row.status !== "pending" || row.expires_at <= c.var.deps.now()) return null;
+  // Only the person whose device asked can answer; anyone else sees "not found".
+  if (!row || row.account_id !== s.accountId || row.user_id !== s.userId || row.status !== "pending" || row.expires_at <= c.var.deps.now()) {
+    return null;
+  }
   return row;
 }
 
@@ -345,7 +366,7 @@ for (const answer of ["approve", "deny"] as const) {
     if (!csrfOk(c, s, body)) return apiError(c, 403, "csrf");
     const result = (state: ConfirmState, status: 200 | 403 | 404 | 409 = 200) =>
       form ? c.redirect(`/action-levels/confirm?result=${state}`, 303) : c.json({ status: state }, status);
-    const row = await findConfirmation(c, body?.ref, s.accountId);
+    const row = await findConfirmation(c, body?.ref, s);
     if (!row) return result("notfound", 404);
     const now = c.var.deps.now();
     if (answer === "deny") {
@@ -365,7 +386,7 @@ for (const answer of ["approve", "deny"] as const) {
       `UPDATE action_level_confirmations SET status = 'approved', approved_at = ?, fresh_auth_at = ?
         WHERE token_hash = ? AND status = 'pending' AND expires_at > ?`,
     )
-      .bind(now, s.createdAt, row.token_hash, now)
+      .bind(now, s.freshAuthAt, row.token_hash, now)
       .run();
     return (ok.meta.changes ?? 0) > 0 ? result("approved") : result("notfound", 404);
   });
@@ -391,7 +412,9 @@ actionLevelPageRoutes.get("/account/action-levels/review", async (c) => {
   if (current.revision !== revision) return c.redirect("/account?al=stale#action-levels", 302);
   const proposal = toProposal(current);
   proposal.override = [...proposal.override.filter((o) => o.id !== id), { id, level, shipped_seen: action.level, acknowledged: shippedMatrix().acknowledge }];
-  const needsFresh = diff(current, proposal).some((ch) => ch.needsFresh);
+  const changes = diff(current, proposal);
+  const needsFresh = changes.some((ch) => ch.needsFresh);
+  const warnings = changes.some((ch) => ch.loosens) ? warningsFor(id, level) : [];
   return renderPage(
     c,
     ReviewChangePage({
@@ -399,6 +422,7 @@ actionLevelPageRoutes.get("/account/action-levels/review", async (c) => {
       action,
       level,
       revision,
+      warnings,
       acknowledgement: shippedMatrix().acknowledge,
       needsFresh,
       fresh: isFreshSignIn(s, c.var.deps.now(), FRESH_SIGN_IN_WINDOW_MS),
@@ -419,7 +443,7 @@ actionLevelPageRoutes.get("/action-levels/confirm", async (c) => {
     return renderPage(c, ConfirmDeviceChangePage({ ...base, state: result }));
   }
   const ref = c.req.query("ref");
-  const row = await findConfirmation(c, ref, s.accountId);
+  const row = await findConfirmation(c, ref, s);
   if (!row) return renderPage(c, ConfirmDeviceChangePage({ ...base, state: "notfound" }), 404);
   const current = await loadDoc(c.env.DB, s.accountId);
   if (current.revision !== row.base_revision) return renderPage(c, ConfirmDeviceChangePage({ ...base, state: "outdated" }));
