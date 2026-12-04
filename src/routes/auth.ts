@@ -17,7 +17,7 @@ import { senderFromEnv } from "../lib/email";
 import { googleFreshAuthAt } from "../lib/google-id-token";
 import { isFormRequest, readFields, str } from "../lib/http";
 import { createSession, csrfOk, destroySession, secureCookieOptions } from "../lib/session";
-import { oidcConfig, oidcProfile } from "../lib/oidc";
+import { authorizeUrl, OidcDiscoveryError, oidcConfig, oidcProfile } from "../lib/oidc";
 import { OidcTokenError } from "../lib/oidc-jwt";
 import {
   EMAIL_ISSUER,
@@ -209,19 +209,13 @@ async function beginOAuth(c: Ctx, provider: Provider, redirectTo: string, opts: 
   const challenge = await pkceChallenge(verifier);
   let url: string;
   if (provider === "oidc") {
-    const cfg = oidcConfig(c.env)!;
-    const params = new URLSearchParams({
-      client_id: cfg.clientId,
-      redirect_uri: callbackUrl(c, provider),
-      response_type: "code",
-      state,
-      code_challenge: challenge,
-      code_challenge_method: "S256",
-      // A fresh sign-in (`reauth=1`) skips the service's single sign-on and
-      // asks the person to sign in again; `auth_time` then proves it.
-      ...(opts.reauth ? { prompt: "login", max_age: "0" } : {}),
-    });
-    url = `${cfg.issuer}/authorize?${params.toString()}`;
+    try {
+      url = await authorizeUrl(c, oidcConfig(c.env)!, { redirectUri: callbackUrl(c, provider), state, challenge, reauth: opts.reauth });
+    } catch (e) {
+      // Discovery failed or didn't match the issuer: fail closed.
+      console.error(`oauth oidc start failed${e instanceof OidcDiscoveryError ? `: ${e.code}` : ""}`);
+      return errorPage(c, "error.oauth", 503);
+    }
   } else {
     const creds = providerCreds(c, provider)!;
     const params =
@@ -319,7 +313,8 @@ for (const provider of PROVIDERS) {
     } catch (e) {
       if (e instanceof OAuthError) return errorPage(c, e.messageKey);
       // Closed codes only: never a token, email or provider message.
-      console.error(`oauth ${provider} exchange failed${e instanceof OidcTokenError ? `: ${e.code}` : ""}`);
+      const code = e instanceof OidcTokenError || e instanceof OidcDiscoveryError ? `: ${e.code}` : "";
+      console.error(`oauth ${provider} exchange failed${code}`);
       return errorPage(c, "error.oauth");
     }
     const now = c.var.deps.now();

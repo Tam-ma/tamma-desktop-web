@@ -1,33 +1,17 @@
-import { webcrypto } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { b64urlEncode, b64urlJson, sha256, utf8 } from "../src/lib/crypto";
+import { b64urlEncode, b64urlJson, sha256 } from "../src/lib/crypto";
 import { normalizeIssuer, oidcConfig, resetOidcVerifiers } from "../src/lib/oidc";
 import { OidcTokenError, OidcVerifier } from "../src/lib/oidc-jwt";
+import { getKeyring, verifySeatJwt } from "../src/lib/seat";
 import { SESSION_COOKIE } from "../src/lib/session";
-import { CookieJar, createHarness, json, type Harness } from "./helpers/harness";
+import { CookieJar, createHarness, deviceKeyThumbprint, json, type Harness } from "./helpers/harness";
+import { DEVICE_CODE_GRANT, MockIssuer, newSigner, signJwt as signToken, type Signer } from "./helpers/mock-issuer";
 
-// A fake issuer: never the real service. Local keys, local JWKS, signed test tokens.
+// A local issuer only: never a real one.
 const ISSUER = "https://id.issuer.test";
 const CLIENT_ID = "tamma-desktop-web";
-
-interface TestSigner {
-  kid: string;
-  privateKey: webcrypto.CryptoKey;
-  jwk: Record<string, unknown>;
-}
-
-async function newSigner(kid: string): Promise<TestSigner> {
-  const pair = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])) as unknown as webcrypto.CryptoKeyPair;
-  const pub = await crypto.subtle.exportKey("jwk", pair.publicKey);
-  return { kid, privateKey: pair.privateKey, jwk: { kty: "EC", crv: "P-256", x: pub.x, y: pub.y, kid, alg: "ES256", use: "sig" } };
-}
-
-async function signToken(signer: TestSigner, claims: Record<string, unknown>, header: Record<string, unknown> = {}): Promise<string> {
-  const h = b64urlJson({ alg: "ES256", typ: "JWT", kid: signer.kid, ...header });
-  const p = b64urlJson(claims);
-  const sig = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, signer.privateKey, utf8(`${h}.${p}`)));
-  return `${h}.${p}.${b64urlEncode(sig)}`;
-}
+const DESKTOP_ID = "tamma-desktop";
+const CALLBACK = "https://desktop.test/auth/oidc/callback";
 
 function accessClaims(nowMs: number, over: Record<string, unknown> = {}, props: Record<string, unknown> = {}) {
   const now = Math.floor(nowMs / 1000);
@@ -35,10 +19,9 @@ function accessClaims(nowMs: number, over: Record<string, unknown> = {}, props: 
     mode: "access",
     type: "user",
     properties: { id: "user-123", email: "Noor@Example.com", roles: ["member"], tenantId: "default", ...props },
-    jti: "jti-1",
+    jti: `jti-${Math.random()}`,
     aud: CLIENT_ID,
     iss: ISSUER,
-    // `sub` is a hash of properties at the service: it changes, so it must not matter.
     sub: `user:${Math.random().toString(16).slice(2, 18)}`,
     iat: now,
     exp: now + 900,
@@ -47,105 +30,109 @@ function accessClaims(nowMs: number, over: Record<string, unknown> = {}, props: 
   };
 }
 
-interface FakeIssuer {
-  signer: TestSigner;
-  jwks: Array<Record<string, unknown>>;
-  jwksCalls: number;
-  jwksDown: boolean;
-  nextAccessToken: () => Promise<string>;
-  tokenBodies: URLSearchParams[];
+async function setup(env: Record<string, string> = {}) {
+  resetOidcVerifiers();
+  const h = await createHarness({
+    OIDC_ISSUER: ISSUER,
+    OIDC_CLIENT_ID: CLIENT_ID,
+    OIDC_DISPLAY_NAME: "Hamza Labs",
+    OIDC_DESKTOP_CLIENT_ID: DESKTOP_ID,
+    ...env,
+  });
+  const issuer = await MockIssuer.create(ISSUER, h.clock, h.mock);
+  issuer
+    .addClient({ id: CLIENT_ID, redirectUris: [CALLBACK], grants: ["authorization_code", "refresh_token"], ...(env.OIDC_CLIENT_SECRET ? { secret: "web-secret" } : {}) })
+    .addClient({ id: DESKTOP_ID, redirectUris: [], grants: ["device_code", "refresh_token"] });
+  return { h, issuer };
 }
 
-function installIssuer(h: Harness, signer: TestSigner): FakeIssuer {
-  const fake: FakeIssuer = {
-    signer,
-    jwks: [signer.jwk],
-    jwksCalls: 0,
-    jwksDown: false,
-    nextAccessToken: () => signToken(signer, accessClaims(h.clock.now)),
-    tokenBodies: [],
-  };
-  h.mock
-    .on(`${ISSUER}/.well-known/jwks.json`, () => {
-      fake.jwksCalls++;
-      return fake.jwksDown ? new Response("down", { status: 503 }) : json({ keys: fake.jwks });
-    })
-    .on(`${ISSUER}/token`, async (_u, init) => {
-      const body = new URLSearchParams(String(init?.body));
-      fake.tokenBodies.push(body);
-      if (body.get("grant_type") !== "authorization_code" || !body.get("code_verifier") || body.get("client_id") !== CLIENT_ID) {
-        return json({ error: "invalid_grant" }, 400);
-      }
-      return json({ access_token: await fake.nextAccessToken(), token_type: "bearer", expires_in: 900, refresh_token: "user:abc:REFRESH-SECRET-1" });
-    });
-  return fake;
-}
-
-async function oidcSignIn(h: Harness, jar = new CookieJar(), query = "") {
+/** Browser: start at this site, sign in at the issuer, come back to the callback. */
+async function webSignIn(h: Harness, issuer: MockIssuer, jar = new CookieJar(), query = "") {
   const start = await h.request(`/auth/oidc/start${query}`, { jar });
   expect(start.status).toBe(302);
-  const loc = new URL(start.headers.get("location")!);
-  const res = await h.request(`/auth/oidc/callback?code=code-1&state=${loc.searchParams.get("state")}`, { jar });
-  return { start: loc, res, jar };
+  const authorize = new URL(start.headers.get("location")!);
+  const back = issuer.authorize(authorize);
+  const cb = new URL(back.headers.get("location") ?? "https://desktop.test/auth/oidc/callback");
+  const res = await h.request(cb.pathname + cb.search, { jar });
+  return { start: authorize, res, jar };
 }
 
-describe("OIDC sign-in service (public client, PKCE)", () => {
+describe("OIDC sign-in on the web (PKCE, discovery)", () => {
   let h: Harness;
-  let fake: FakeIssuer;
+  let issuer: MockIssuer;
   beforeEach(async () => {
-    resetOidcVerifiers();
-    h = await createHarness({ OIDC_ISSUER: ISSUER, OIDC_CLIENT_ID: CLIENT_ID, OIDC_DISPLAY_NAME: "Al Ummah Now" });
-    fake = installIssuer(h, await newSigner("k1"));
+    ({ h, issuer } = await setup());
   });
   afterEach(() => vi.restoreAllMocks());
 
-  it("sends PKCE S256 and no client secret, then creates a new account keyed by properties.id", async () => {
-    const { start, res, jar } = await oidcSignIn(h);
+  it("public client: PKCE S256 and no secret; a new account keyed by (issuer, properties.id)", async () => {
+    const { start, res, jar } = await webSignIn(h, issuer);
     expect(start.origin + start.pathname).toBe(`${ISSUER}/authorize`);
     expect(start.searchParams.get("client_id")).toBe(CLIENT_ID);
-    expect(start.searchParams.get("response_type")).toBe("code");
     expect(start.searchParams.get("code_challenge_method")).toBe("S256");
-    expect(start.searchParams.get("redirect_uri")).toBe("https://desktop.test/auth/oidc/callback");
-    expect(start.searchParams.has("client_secret")).toBe(false);
-
+    expect(start.searchParams.get("redirect_uri")).toBe(CALLBACK);
+    expect(start.searchParams.has("theme")).toBe(false);
     expect(res.status).toBe(302);
     expect(jar.get(SESSION_COOKIE)).toBeTruthy();
-    const body = fake.tokenBodies[0]!;
-    expect(body.has("client_secret")).toBe(false);
-    expect(b64urlEncode(await sha256(body.get("code_verifier")!))).toBe(start.searchParams.get("code_challenge"));
-
+    const req = issuer.tokenRequests[0]!;
+    expect(req.authorization).toBeNull();
+    expect(req.body.has("client_secret")).toBe(false);
+    expect(b64urlEncode(await sha256(req.body.get("code_verifier")!))).toBe(start.searchParams.get("code_challenge"));
     const m = h.db.get<{ user_id: string; issuer: string; subject: string; email: string }>("SELECT * FROM login_methods WHERE kind = 'oidc'")!;
     expect(m).toMatchObject({ issuer: ISSUER, subject: "user-123", email: "noor@example.com" });
-    expect(h.db.get<{ email: string }>("SELECT email FROM users WHERE id = ?", m.user_id)!.email).toBe("noor@example.com");
   });
 
-  it("finds the same account when sub, email and roles change (properties.id is the key)", async () => {
-    await oidcSignIn(h);
+  it("confidential client: sends its secret by HTTP Basic (from env, never the repo) and passes the theme", async () => {
+    ({ h, issuer } = await setup({ OIDC_CLIENT_SECRET: "web-secret", OIDC_THEME: "tamma-dark" }));
+    const { start, res } = await webSignIn(h, issuer);
+    expect(start.searchParams.get("theme")).toBe("tamma-dark");
+    expect(res.status).toBe(302);
+    const req = issuer.tokenRequests[0]!;
+    expect(req.authorization).toBe(`Basic ${btoa(`${CLIENT_ID}:web-secret`)}`);
+    expect(req.body.has("client_secret")).toBe(false);
+    expect(req.body.get("code_verifier")).toBeTruthy();
+  });
+
+  it("a wrong client secret is refused by the issuer and signs no one in", async () => {
+    ({ h, issuer } = await setup({ OIDC_CLIENT_SECRET: "wrong" }));
+    const { res, jar } = await webSignIn(h, issuer);
+    expect(res.status).toBe(400);
+    expect(jar.get(SESSION_COOKIE)).toBeUndefined();
+  });
+
+  it("fails closed when discovery is down, names another issuer, or points off the issuer's host", async () => {
+    issuer.discoveryDown = true;
+    expect((await h.request("/auth/oidc/start")).status).toBe(503);
+    for (const bad of [{ issuer: "https://evil.test" }, { token_endpoint: "https://evil.test/token" }, { jwks_uri: "http://id.issuer.test/jwks" }]) {
+      resetOidcVerifiers();
+      issuer.discoveryDown = false;
+      issuer.discoveryOverrides = bad;
+      expect((await h.request("/auth/oidc/start")).status).toBe(503);
+    }
+  });
+
+  it("finds the same account when sub, email and roles change", async () => {
+    await webSignIn(h, issuer);
     const userId = h.db.get<{ user_id: string }>("SELECT user_id FROM login_methods WHERE kind = 'oidc'")!.user_id;
-    fake.nextAccessToken = () => signToken(fake.signer, accessClaims(h.clock.now, { sub: "user:different" }, { email: "noor.new@example.com", roles: ["admin"] }));
-    const { res } = await oidcSignIn(h);
+    issuer.nextUser = { id: "user-123", email: "noor.new@example.com", roles: ["admin"] };
+    const { res } = await webSignIn(h, issuer);
     expect(res.status).toBe(302);
     expect(h.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM users")!.n).toBe(1);
     expect(h.db.get<{ user_id: string }>("SELECT user_id FROM sessions ORDER BY created_at DESC LIMIT 1")!.user_id).toBe(userId);
   });
 
   it("keys the link on (issuer, properties.id): the same id at another issuer is a different identity", async () => {
-    await oidcSignIn(h);
-    // Same database, now pointed at another issuer (e.g. stage vs production) with the same properties.id.
+    await webSignIn(h, issuer);
     const OTHER = "https://id.other-issuer.test";
-    resetOidcVerifiers();
     const h2Env = { ...h.env, OIDC_ISSUER: OTHER };
-    const signer = await newSigner("o1");
-    h.mock
-      .on(`${OTHER}/.well-known/jwks.json`, () => json({ keys: [signer.jwk] }))
-      .on(`${OTHER}/token`, async () =>
-        json({ access_token: await signToken(signer, accessClaims(h.clock.now, { iss: OTHER }, { email: "noor2@example.com" })), token_type: "bearer" }),
-      );
+    const other = await MockIssuer.create(OTHER, h.clock, h.mock);
+    other.addClient({ id: CLIENT_ID, redirectUris: [CALLBACK], grants: ["authorization_code"] });
+    other.nextUser = { id: "user-123", email: "noor2@example.com" };
     const jar = new CookieJar();
     const start = await h.app.request("https://desktop.test/auth/oidc/start", {}, h2Env);
     jar.absorb(start);
-    const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
-    const res = await h.app.request(`https://desktop.test/auth/oidc/callback?code=c&state=${state}`, { headers: { cookie: jar.header() } }, h2Env);
+    const back = new URL(other.authorize(new URL(start.headers.get("location")!)).headers.get("location")!);
+    const res = await h.app.request(`https://desktop.test${back.pathname}${back.search}`, { headers: { cookie: jar.header() } }, h2Env);
     expect(res.status).toBe(302);
     const rows = h.db.raw.prepare("SELECT issuer, subject, user_id FROM login_methods WHERE kind = 'oidc' ORDER BY issuer").all() as Array<{ issuer: string; subject: string; user_id: string }>;
     expect(rows.map((r) => [r.issuer, r.subject])).toEqual([
@@ -157,7 +144,7 @@ describe("OIDC sign-in service (public client, PKCE)", () => {
 
   it("never matches an existing account by email", async () => {
     const existing = await h.login("noor@example.com");
-    const { res, jar } = await oidcSignIn(h);
+    const { res, jar } = await webSignIn(h, issuer);
     expect(res.status).toBe(403);
     expect(jar.get(SESSION_COOKIE)).toBeUndefined();
     expect(h.db.get("SELECT 1 FROM login_methods WHERE kind = 'oidc'")).toBeUndefined();
@@ -167,100 +154,65 @@ describe("OIDC sign-in service (public client, PKCE)", () => {
   it("links to a signed-in account explicitly, then signs in to it", async () => {
     const me = await h.login("dev@example.com");
     const link = await h.postForm("/auth/oidc/link", { csrf_token: me.csrf }, { jar: me.jar });
-    const state = new URL(link.headers.get("location")!).searchParams.get("state")!;
-    const cb = await h.request(`/auth/oidc/callback?code=c&state=${state}`, { jar: me.jar });
+    const back = new URL(issuer.authorize(new URL(link.headers.get("location")!)).headers.get("location")!);
+    const cb = await h.request(back.pathname + back.search, { jar: me.jar });
     expect(cb.headers.get("location")).toBe("/account?methods=linked#sign-in-methods");
-    const { res } = await oidcSignIn(h);
+    const { res } = await webSignIn(h, issuer);
     expect(res.status).toBe(302);
     expect(h.db.get<{ user_id: string }>("SELECT user_id FROM sessions ORDER BY created_at DESC LIMIT 1")!.user_id).toBe(me.userId);
   });
 
-  it("never stores or logs the service's tokens", async () => {
+  it("never stores or logs the service's tokens or the person's email", async () => {
     const logs: string[] = [];
     for (const k of ["log", "warn", "error", "info"] as const) vi.spyOn(console, k).mockImplementation((...a: unknown[]) => void logs.push(a.join(" ")));
-    let issued = "";
-    fake.nextAccessToken = async () => (issued = await signToken(fake.signer, accessClaims(h.clock.now)));
-    await oidcSignIn(h);
-    // A failing sign-in logs only a closed code.
-    fake.nextAccessToken = () => signToken(fake.signer, accessClaims(h.clock.now, { aud: "someone-else" }));
-    await oidcSignIn(h);
+    await webSignIn(h, issuer);
+    issuer.claimOverrides = { aud: "someone-else" };
+    await webSignIn(h, issuer);
     const dump = JSON.stringify(
       h.db.raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().flatMap((t) => h.db.raw.prepare(`SELECT * FROM "${(t as { name: string }).name}"`).all()),
     );
-    expect(dump).not.toContain("REFRESH-SECRET");
-    expect(dump).not.toContain(issued.split(".")[2]!);
-    expect(logs.join("\n")).not.toContain("REFRESH-SECRET");
+    expect(dump).not.toMatch(/user:[0-9a-f]{16}:/); // no refresh token
+    expect(dump).not.toContain("eyJ"); // no JWT
     expect(logs.join("\n")).not.toContain("noor");
+    expect(logs.join("\n")).not.toContain("eyJ");
     expect(logs.join("\n")).toContain("oauth oidc exchange failed: aud");
   });
 
   it("a fresh sign-in asks the service again and trusts a recent auth_time only", async () => {
     const me = await h.login("dev@example.com");
     const link = await h.postForm("/auth/oidc/link", { csrf_token: me.csrf }, { jar: me.jar });
-    await h.request(`/auth/oidc/callback?code=c&state=${new URL(link.headers.get("location")!).searchParams.get("state")}`, { jar: me.jar });
+    const back = new URL(issuer.authorize(new URL(link.headers.get("location")!)).headers.get("location")!);
+    await h.request(back.pathname + back.search, { jar: me.jar });
     const page = await (await h.request("/login?reauth=1&next=%2Faccount", { jar: me.jar })).text();
     expect(page).toContain("/auth/oidc/start?redirect_to=%2Faccount&amp;reauth=1");
-
-    fake.nextAccessToken = () => signToken(fake.signer, accessClaims(h.clock.now, { auth_time: Math.floor(h.clock.now / 1000) - 5 }));
-    const { start } = await oidcSignIn(h, me.jar, "?reauth=1");
+    const { start } = await webSignIn(h, issuer, me.jar, "?reauth=1");
     expect(start.searchParams.get("prompt")).toBe("login");
     expect(start.searchParams.get("max_age")).toBe("0");
-    const fresh = h.db.get<{ fresh_auth_at: number | null }>("SELECT fresh_auth_at FROM sessions ORDER BY created_at DESC LIMIT 1")!;
-    expect(fresh.fresh_auth_at).toBe(Math.floor(h.clock.now / 1000) * 1000 - 5000);
-
+    expect(h.db.get<{ fresh_auth_at: number | null }>("SELECT fresh_auth_at FROM sessions ORDER BY created_at DESC LIMIT 1")!.fresh_auth_at).toBe(
+      Math.floor(h.clock.now / 1000) * 1000,
+    );
     // Silent single sign-on: an old auth_time is not fresh.
     h.clock.now += 1000;
-    fake.nextAccessToken = () => signToken(fake.signer, accessClaims(h.clock.now));
-    await oidcSignIn(h, new CookieJar());
+    await webSignIn(h, issuer, new CookieJar());
     expect(h.db.get<{ fresh_auth_at: number | null }>("SELECT fresh_auth_at FROM sessions ORDER BY created_at DESC LIMIT 1")!.fresh_auth_at).toBeNull();
   });
 
-  it("Desktop device flow works for an account that only has the sign-in service (no GitHub)", async () => {
-    const { deviceKeyThumbprint } = await import("./helpers/harness");
-    const { getKeyring, verifySeatJwt } = await import("../src/lib/seat");
-    const jkt = await deviceKeyThumbprint();
-    const start = (await (await h.postJson("/api/v1/device/start", { device_id: "desk-1", key_thumbprint: jkt })).json()) as { device_code: string; user_code: string };
-    // The browser opens /device, is sent to sign in, signs in with the service and comes back.
-    const jar = new CookieJar();
-    const toLogin = await h.request(`/device?code=${start.user_code}`, { jar });
-    const next = new URL(toLogin.headers.get("location")!, "https://desktop.test").searchParams.get("next")!;
-    const { res } = await oidcSignIn(h, jar, `?redirect_to=${encodeURIComponent(next)}`);
-    expect(res.headers.get("location")).toBe(`/device?code=${start.user_code}`);
-    const csrf = h.db.get<{ csrf_token: string }>("SELECT csrf_token FROM sessions ORDER BY created_at DESC LIMIT 1")!.csrf_token;
-    expect((await h.postJson("/api/v1/device/approve", { user_code: start.user_code }, { jar, csrf })).status).toBe(200);
-    h.clock.now += 5000;
-    const polled = (await (await h.postJson("/api/v1/device/poll", { device_code: start.device_code, device_id: "desk-1", key_thumbprint: jkt })).json()) as {
-      status: string;
-      seat_jwt: string;
-    };
-    expect(polled.status).toBe("approved");
-    const ids = h.db.get<{ user_id: string; account_id: string }>(
-      "SELECT m.user_id, a.id AS account_id FROM login_methods m JOIN accounts a ON a.owner_user_id = m.user_id WHERE m.kind = 'oidc'",
-    )!;
-    const ring = await getKeyring(h.env.SEAT_SIGNING_KEYS_JSON);
-    const claims = await verifySeatJwt(polled.seat_jwt, ring.publicKeys, { issuer: "tamma-desktop-id", nowMs: h.clock.now });
-    // Brain keys the seat on Tamma's own ids, never a provider id.
-    expect(claims).toMatchObject({ sub: ids.user_id, tid: ids.account_id });
-    expect(h.db.get("SELECT 1 FROM login_methods WHERE kind = 'github'")).toBeUndefined();
-  });
-
-  it("lets Connect forms redirect to the sign-in service (CSP form-action)", async () => {
-    const csp = (await h.request("/login")).headers.get("content-security-policy")!;
-    const formAction = csp.split("; ").find((d) => d.startsWith("form-action"))!;
-    expect(formAction.split(" ")).toEqual(expect.arrayContaining(["'self'", ISSUER, "https://github.com", "https://accounts.google.com"]));
+  it("is off until an issuer is configured: today's sign-in only", async () => {
     const bare = await createHarness();
-    expect((await bare.request("/login")).headers.get("content-security-policy")).not.toContain(ISSUER);
-  });
-
-  it("is hidden and refused when issuer or client id is missing", async () => {
-    const bare = await createHarness({ OIDC_ISSUER: ISSUER });
     expect((await bare.request("/auth/oidc/start")).status).toBe(503);
-    expect(await (await bare.request("/login")).text()).not.toContain("/auth/oidc/start");
-    expect(await (await h.request("/login")).text()).toContain("Continue with Al Ummah Now");
+    const login = await (await bare.request("/login")).text();
+    expect(login).not.toContain("/auth/oidc/start");
+    expect(login).toContain("/auth/github/start");
+    expect(await (await bare.request("/api/v1/sign-in/config")).json()).toEqual({ oidc: null });
+    expect((await bare.postJson("/api/v1/device/oidc/exchange", {})).status).toBe(404);
+    expect((await bare.request("/login")).headers.get("content-security-policy")).not.toContain(ISSUER);
+    expect(await (await h.request("/login")).text()).toContain("Continue with Hamza Labs");
+    expect((await h.request("/login")).headers.get("content-security-policy")).toContain(`form-action 'self'`);
+    expect((await h.request("/login")).headers.get("content-security-policy")).toContain(ISSUER);
   });
 
   for (const [name, mutate] of [
-    ["wrong audience", { aud: "other-client" }],
+    ["wrong audience (the Desktop client's token)", { aud: DESKTOP_ID }],
     ["audience array", { aud: [CLIENT_ID] }],
     ["wrong issuer", { iss: "https://evil.test" }],
     ["expired beyond leeway", { exp: Math.floor(Date.UTC(2026, 10, 29, 12, 0, 0) / 1000) - 61 }],
@@ -269,8 +221,8 @@ describe("OIDC sign-in service (public client, PKCE)", () => {
     ["no properties.id", { properties: { email: "x@example.com" } }],
   ] as const) {
     it(`refuses a token with ${name}`, async () => {
-      fake.nextAccessToken = () => signToken(fake.signer, { ...accessClaims(h.clock.now), ...mutate });
-      const { res, jar } = await oidcSignIn(h);
+      issuer.claimOverrides = mutate;
+      const { res, jar } = await webSignIn(h, issuer);
       expect(res.status).toBe(400);
       expect(jar.get(SESSION_COOKIE)).toBeUndefined();
       expect(h.db.get("SELECT 1 FROM users")).toBeUndefined();
@@ -278,14 +230,135 @@ describe("OIDC sign-in service (public client, PKCE)", () => {
   }
 
   it("accepts a token expired within the 60 s leeway", async () => {
-    fake.nextAccessToken = () => signToken(fake.signer, accessClaims(h.clock.now, { exp: Math.floor(h.clock.now / 1000) - 30 }));
-    expect((await oidcSignIn(h)).res.status).toBe(302);
+    issuer.claimOverrides = { exp: Math.floor(h.clock.now / 1000) - 30 };
+    expect((await webSignIn(h, issuer)).res.status).toBe(302);
+  });
+});
+
+describe("Tamma Desktop with the sign-in service (device code at the issuer, exchange here)", () => {
+  let h: Harness;
+  let issuer: MockIssuer;
+  let jkt: string;
+  beforeEach(async () => {
+    ({ h, issuer } = await setup());
+    jkt = await deviceKeyThumbprint();
+  });
+
+  /** What Tamma Desktop does: RFC 8628 at the issuer as the public Desktop client. */
+  async function desktopDeviceSignIn(approve = true) {
+    const form = (b: Record<string, string>) => ({ method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(b).toString() });
+    const start = (await (await h.mock.fetch(`${ISSUER}/device_authorization`, form({ client_id: DESKTOP_ID }))).json()) as Record<string, string>;
+    expect(start.verification_uri).toBe(`${ISSUER}/activate`);
+    const poll = async () => (await h.mock.fetch(`${ISSUER}/token`, form({ grant_type: DEVICE_CODE_GRANT, device_code: start.device_code!, client_id: DESKTOP_ID }))).json() as Promise<Record<string, unknown>>;
+    expect((await poll()).error).toBe("authorization_pending");
+    expect((await poll()).error).toBe("slow_down");
+    if (approve) issuer.approve(start.user_code!);
+    else issuer.deny(start.user_code!);
+    h.clock.now += 10_000;
+    return poll();
+  }
+
+  const exchange = (access_token: string, extra: Record<string, unknown> = {}) =>
+    h.postJson("/api/v1/device/oidc/exchange", { access_token, device_id: "desk-1", key_thumbprint: jkt, label: "Studio", ...extra });
+
+  const refresh = async (refresh_token: string) => {
+    const res = await h.mock.fetch(`${ISSUER}/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token, client_id: DESKTOP_ID }).toString(),
+    });
+    return { status: res.status, body: (await res.json()) as Record<string, string> };
+  };
+
+  it("publishes the Desktop client config for the app", async () => {
+    expect(await (await h.request("/api/v1/sign-in/config")).json()).toEqual({
+      oidc: { issuer: ISSUER, client_id: DESKTOP_ID, display_name: "Hamza Labs", loopback: false },
+    });
+    const withLoopback = await createHarness({ OIDC_ISSUER: ISSUER, OIDC_CLIENT_ID: CLIENT_ID, OIDC_DESKTOP_CLIENT_ID: DESKTOP_ID, OIDC_DESKTOP_LOOPBACK: "on" });
+    expect(((await (await withLoopback.request("/api/v1/sign-in/config")).json()) as { oidc: { loopback: boolean } }).oidc.loopback).toBe(true);
+    const webOnly = await createHarness({ OIDC_ISSUER: ISSUER, OIDC_CLIENT_ID: CLIENT_ID });
+    expect(await (await webOnly.request("/api/v1/sign-in/config")).json()).toEqual({ oidc: null });
+  });
+
+  it("device code → exchange → a Tamma seat for a brand-new account with no GitHub", async () => {
+    const tokens = await desktopDeviceSignIn();
+    expect(typeof tokens.access_token).toBe("string");
+    expect(typeof tokens.refresh_token).toBe("string");
+    const res = await exchange(tokens.access_token as string);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { status: string; seat_jwt: string; refresh_token: string; brain_url: string };
+    expect(body.status).toBe("approved");
+    expect(body.brain_url).toBe("https://brain.test");
+    const ids = h.db.get<{ user_id: string; account_id: string }>(
+      "SELECT m.user_id, a.id AS account_id FROM login_methods m JOIN accounts a ON a.owner_user_id = m.user_id WHERE m.kind = 'oidc' AND m.issuer = ? AND m.subject = 'user-123'",
+      ISSUER,
+    )!;
+    const ring = await getKeyring(h.env.SEAT_SIGNING_KEYS_JSON);
+    // Brain keeps its own seat JWTs: Tamma's ids, never the service's.
+    const claims = await verifySeatJwt(body.seat_jwt, ring.publicKeys, { issuer: "tamma-desktop-id", nowMs: h.clock.now });
+    expect(claims).toMatchObject({ sub: ids.user_id, tid: ids.account_id, cnf: { jkt } });
+    expect(h.db.get<{ label: string }>("SELECT label FROM desktop_devices WHERE device_id = 'desk-1'")!.label).toBe("Studio");
+    expect(h.db.get("SELECT 1 FROM login_methods WHERE kind = 'github'")).toBeUndefined();
+  });
+
+  it("a denied device code gives no tokens", async () => {
+    expect((await desktopDeviceSignIn(false)).error).toBe("access_denied");
+  });
+
+  it("uses each access token once, and only one minted for the Desktop client", async () => {
+    const tokens = await desktopDeviceSignIn();
+    expect((await exchange(tokens.access_token as string)).status).toBe(200);
+    const again = await exchange(tokens.access_token as string);
+    expect(again.status).toBe(401);
+    expect(await again.json()).toEqual({ error: "token_used" });
+    // A token for the web client (aud = web) can't enroll a device.
+    const webToken = await issuer.accessToken(CLIENT_ID, issuer.nextUser, Math.floor(h.clock.now / 1000));
+    expect((await exchange(webToken)).status).toBe(401);
+    expect((await exchange("not-a-jwt")).status).toBe(401);
+    expect((await h.postJson("/api/v1/device/oidc/exchange", { access_token: webToken, device_id: "bad id!", key_thumbprint: jkt })).status).toBe(400);
+  });
+
+  it("refresh rotates; a new access token re-enrolls the same account; reuse revokes the family", async () => {
+    const tokens = await desktopDeviceSignIn();
+    await exchange(tokens.access_token as string);
+    const first = await refresh(tokens.refresh_token as string);
+    expect(first.status).toBe(200);
+    expect(first.body.refresh_token).not.toBe(tokens.refresh_token);
+    // Racing within 120 s: the same next tokens.
+    expect((await refresh(tokens.refresh_token as string)).body.refresh_token).toBe(first.body.refresh_token);
+    const again = await exchange(first.body.access_token!);
+    expect(again.status).toBe(200);
+    expect(h.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM users")!.n).toBe(1);
+    expect(h.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM desktop_devices")!.n).toBe(1);
+    // Reuse after the grace window: invalid_grant, and the rotated token dies too.
+    h.clock.now += 121_000;
+    const reused = await refresh(tokens.refresh_token as string);
+    expect(reused).toEqual({ status: 400, body: expect.objectContaining({ error: "invalid_grant" }) });
+    expect((await refresh(first.body.refresh_token!)).body.error).toBe("invalid_grant");
+  });
+
+  it("never matches an existing account by email and enrolls nothing", async () => {
+    await h.login("noor@example.com");
+    const tokens = await desktopDeviceSignIn();
+    const res = await exchange(tokens.access_token as string);
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "email_in_use" });
+    expect(h.db.get("SELECT 1 FROM desktop_devices")).toBeUndefined();
+  });
+
+  it("refuses with 503 (and enrolls nothing) when the issuer's keys can't be read", async () => {
+    const tokens = await desktopDeviceSignIn();
+    resetOidcVerifiers();
+    issuer.jwksDown = true;
+    const res = await exchange(tokens.access_token as string);
+    expect(res.status).toBe(503);
+    expect(h.db.get("SELECT 1 FROM users")).toBeUndefined();
   });
 });
 
 describe("OidcVerifier (ES256 + JWKS)", () => {
   const now = Date.UTC(2026, 10, 29, 12, 0, 0);
-  let signer: TestSigner;
+  let signer: Signer;
   let keys: Array<Record<string, unknown>>;
   let calls: number;
   let down: boolean;
@@ -318,7 +391,7 @@ describe("OidcVerifier (ES256 + JWKS)", () => {
     expect(calls).toBe(1);
   });
 
-  it("refuses alg none / HS256, a bad signature and a wrong-curve key", async () => {
+  it("refuses alg none / HS256, a bad signature and a wrong key", async () => {
     const v = new OidcVerifier(ISSUER, CLIENT_ID);
     const good = await signToken(signer, accessClaims(now));
     const [h, p] = good.split(".");
@@ -336,17 +409,13 @@ describe("OidcVerifier (ES256 + JWKS)", () => {
     const v = new OidcVerifier(ISSUER, CLIENT_ID);
     await v.verify(await signToken(signer, accessClaims(now)), fetchJwks, now);
     expect(calls).toBe(1);
-    // The issuer rotates: a new key appears.
     const rotated = await newSigner("k2");
     keys = [signer.jwk, rotated.jwk];
     const t2 = await signToken(rotated, accessClaims(now));
-    // Within 30 s of the last read: refused without a fetch.
     expect(await code(v.verify(t2, fetchJwks, now + 10_000))).toBe("unknown_kid");
     expect(calls).toBe(1);
-    // After 30 s: one re-read, and the new key works.
     expect(await code(v.verify(t2, fetchJwks, now + 31_000))).toBe("ok");
     expect(calls).toBe(2);
-    // A kid that never exists can't make us fetch on every request.
     const stray = await newSigner("k-unknown");
     const t3 = await signToken(stray, accessClaims(now));
     expect(await code(v.verify(t3, fetchJwks, now + 32_000))).toBe("unknown_kid");
@@ -372,13 +441,14 @@ describe("OidcVerifier (ES256 + JWKS)", () => {
 });
 
 describe("OIDC config", () => {
-  it("accepts only an https issuer without query, fragment or credentials, and trims the trailing slash", () => {
+  it("accepts only an https issuer and trims the trailing slash; secrets and flags come from env", () => {
     expect(normalizeIssuer("https://auth.example.com/")).toBe("https://auth.example.com");
     expect(normalizeIssuer("https://auth.example.com/tenant/tamma")).toBe("https://auth.example.com/tenant/tamma");
     for (const bad of ["http://auth.example.com", "https://u:p@auth.example.com", "https://auth.example.com/?x=1", "https://auth.example.com/#f", "not a url", "", undefined]) {
       expect(normalizeIssuer(bad)).toBeNull();
     }
     expect(oidcConfig({ DB: null as never, OIDC_ISSUER: "https://a.example", OIDC_CLIENT_ID: "" })).toBeNull();
-    expect(oidcConfig({ DB: null as never, OIDC_ISSUER: "https://a.example", OIDC_CLIENT_ID: "c" })?.displayName).toBe("your Tamma ID");
+    const cfg = oidcConfig({ DB: null as never, OIDC_ISSUER: "https://a.example", OIDC_CLIENT_ID: "c" })!;
+    expect(cfg).toMatchObject({ displayName: "your Tamma ID", clientSecret: null, theme: null, desktopClientId: null, desktopLoopback: false });
   });
 });

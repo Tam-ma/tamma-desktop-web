@@ -142,6 +142,7 @@ jobs:
           TAMMA_BRAIN_URL: ${{ secrets.TAMMA_BRAIN_URL }}
           TAMMA_BRAIN_ADMIN_TOKEN: ${{ secrets.TAMMA_BRAIN_ADMIN_TOKEN }}
           ADMIN_EMAILS: ${{ secrets.ADMIN_EMAILS }}
+          OIDC_CLIENT_SECRET: ${{ secrets.OIDC_CLIENT_SECRET }}
         run: |
           set -euo pipefail
           node -e '
@@ -160,6 +161,7 @@ jobs:
               "TAMMA_BRAIN_URL",
               "TAMMA_BRAIN_ADMIN_TOKEN",
               "ADMIN_EMAILS",
+              "OIDC_CLIENT_SECRET",
             ];
             const payload = {};
             for (const k of names) {

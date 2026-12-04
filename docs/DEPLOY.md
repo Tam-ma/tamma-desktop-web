@@ -50,43 +50,60 @@ attached. OAuth callbacks and device `verification_uri` are built from it.
 
 ### Sign-in service (OpenID Connect, no GitHub needed)
 
-Sign-in without GitHub comes from an OpenAuth sign-in service, such as the
-Al Ummah auth service. That service offers email codes, passwords and
-passkeys. This site is a **public client**: authorization code + PKCE S256,
-with no client secret. It is configured with plain vars, so the service can
-be its own deployment, a tenant of a shared one, or a shared host:
+Sign-in without GitHub comes from an OpenAuth sign-in service, for example
+Hamza Labs Auth or the Al Ummah auth service. That service offers email
+codes, passwords and passkeys. Everything is config, so it can be its own
+deployment, a tenant of a shared one, or a shared host. No host is written
+in the code. The new sign-in stays off, and the login page shows only
+today's methods, until `OIDC_ISSUER` and `OIDC_CLIENT_ID` are set.
 
-| Var | What it is |
-| --- | --- |
-| `OIDC_ISSUER` | The service's issuer URL: https, no trailing slash, exactly the token's `iss` (e.g. `https://auth.example.com`). |
-| `OIDC_CLIENT_ID` | The client id registered at the service. It must equal the token's `aud`. |
-| `OIDC_DISPLAY_NAME` | Button text, e.g. `Al Ummah Now` ("Continue with …"). Optional. |
+Tamma is two clients at the service:
 
-The button appears only when both `OIDC_ISSUER` and `OIDC_CLIENT_ID` are set.
+| Client | Kind | Flows |
+| --- | --- | --- |
+| this site (`OIDC_CLIENT_ID`) | confidential when `OIDC_CLIENT_SECRET` is set, else public | authorization code + PKCE S256; the secret goes by HTTP Basic |
+| Tamma Desktop (`OIDC_DESKTOP_CLIENT_ID`) | public | device code (RFC 8628) first; loopback `127.0.0.1` only when `OIDC_DESKTOP_LOOPBACK=on` |
 
-Register the client at the service with:
+| Setting | Kind | What it is |
+| --- | --- | --- |
+| `OIDC_ISSUER` | var | The issuer URL: https, no trailing slash, exactly the token's `iss` (e.g. `https://auth.example.com`). |
+| `OIDC_CLIENT_ID` | var | This site's client id. It must equal `aud` on its tokens. |
+| `OIDC_CLIENT_SECRET` | **secret** | This site's client secret. Never in the repo. Put it in the `production` GitHub environment as `OIDC_CLIENT_SECRET`; the deploy syncs it (or `wrangler secret put`). |
+| `OIDC_DISPLAY_NAME` | var | Button text, e.g. `Hamza Labs` ("Continue with …"). Optional. |
+| `OIDC_THEME` | var | The service's per-client theme id, sent as `theme` on authorize. Optional. |
+| `OIDC_DESKTOP_CLIENT_ID` | var | Tamma Desktop's public client id. Unset = Desktop keeps the portal device flow. |
+| `OIDC_DESKTOP_LOOPBACK` | var | `on` lets Desktop use the loopback redirect. Off by default. |
 
-- redirect URI `https://<origin>/auth/oidc/callback`, exactly, with grant
-  `authorization_code`;
-- client metadata `{"pkce":"required"}`, because admin-created clients get a
-  secret this site never sends;
-- the client id **not** on the service's confidential-clients list.
+Register at the service:
+
+- **web:** redirect URI `https://<origin>/auth/oidc/callback`, exactly;
+  grant `authorization_code`.
+- **Desktop:** grants `device_code` and `refresh_token`; no secret. The
+  loopback redirect is needed only if `OIDC_DESKTOP_LOOPBACK=on`.
 
 How it works:
 
-- The site verifies the ES256 access token against `<issuer>/.well-known/jwks.json`.
-  It checks `iss`, that `aud` equals the client id, `exp` (60 s leeway), and
-  `type: "user"` with `mode: "access"`.
+- Endpoints come from `<issuer>/.well-known/openid-configuration`. The
+  document must name the same issuer, and every endpoint must be https on the
+  issuer's host. Otherwise sign-in fails closed.
+- Access tokens are ES256, checked against the JWKS: `iss`, `aud` equal to
+  the right client id, `exp` with 60 s leeway, and `type: "user"` with
+  `mode: "access"`.
 - An unknown `kid` re-reads the JWKS, at most every 30 s. If the JWKS can't
   be fetched, sign-in fails closed.
 - Accounts key on the pair (issuer, `properties.id`), never `sub`, because
   `sub` changes when the email or roles do. The issuer is part of the key, so
-  stage, QA and production issuers can coexist; changing `OIDC_ISSUER` makes
+  stage, QA and production issuers can coexist. Changing `OIDC_ISSUER` makes
   new identities rather than reusing the old ones.
+- **This site** keeps its own session. It stores none of the service's tokens.
+- **Desktop** signs in at the service itself and keeps the service's refresh
+  token in the OS keychain only. It sends the short-lived access token to
+  `POST /api/v1/device/oidc/exchange`, where each token is used once (`jti`).
+  It gets back a Tamma seat and device refresh token, exactly like the portal
+  device flow. Desktop reads `GET /api/v1/sign-in/config` to learn the issuer
+  and its client id.
 - Seats are unchanged: the service only proves who the person is, and this
   site still issues its own session and Brain seat JWTs.
-- The site keeps its own session. It stores none of the service's tokens:
-  the access token is verified and dropped, and the refresh token is never kept.
 - A fresh sign-in (action levels) sends `prompt=login&max_age=0` and trusts the token's `auth_time`.
 
 ### Login methods and linking

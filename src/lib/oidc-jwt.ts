@@ -60,6 +60,8 @@ export interface OidcIdentity {
   email: string | null;
   /** `auth_time` (when the person actually signed in), seconds; null if absent. */
   authTime: number | null;
+  /** `jti`, the token's own id; null if absent. */
+  jti: string | null;
   /** `exp`, seconds. */
   exp: number;
 }
@@ -80,7 +82,7 @@ export function jwksUrl(issuer: string): string {
 }
 
 /**
- * Verifies tokens for one issuer and client id. Keep one per isolate so the
+ * Verifies tokens for one issuer and audience (client id). Keep one per isolate so the
  * JWKS cache and the re-fetch limit are shared across requests.
  */
 export class OidcVerifier {
@@ -91,12 +93,14 @@ export class OidcVerifier {
   constructor(
     readonly issuer: string,
     readonly clientId: string,
+    /** From discovery; defaults to `<issuer>/.well-known/jwks.json`. */
+    readonly jwksUri: string = jwksUrl(issuer),
   ) {}
 
   private async fetchJwks(fetchImpl: typeof fetch, nowMs: number): Promise<JwksEntry | null> {
     this.lastFetchAt = nowMs;
     try {
-      const res = await fetchImpl(jwksUrl(this.issuer), {
+      const res = await fetchImpl(this.jwksUri, {
         headers: { Accept: "application/json" },
         signal: AbortSignal.timeout(5000),
       });
@@ -186,6 +190,7 @@ export class OidcVerifier {
       email: verified !== false && typeof email === "string" ? email : null,
       exp: claims.exp,
       authTime,
+      jti: typeof claims.jti === "string" && claims.jti.length > 0 && claims.jti.length <= 255 ? claims.jti : null,
     };
   }
 }
