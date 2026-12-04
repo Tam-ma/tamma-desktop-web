@@ -536,48 +536,92 @@ export async function runRevoke(opts, client, fetchImpl = fetch) {
   }
   const dbAccountId = seat.account_id;
   const dbSeatId = seat.user_id;
-  const alreadyRevoked = seat.revoked_at !== null && seat.revoked_at !== undefined;
 
   const deviceIds = (deviceLookup?.results ?? [])
     .map((d) => d.device_id)
     .filter((id) => typeof id === "string" && isValidId(id));
 
   const nowStr = String(now);
-  const revokeResults = await client.batch([
-    {
-      sql: "UPDATE test_seats SET revoked_at = COALESCE(revoked_at, ?), revoked_by = COALESCE(revoked_by, ?) WHERE account_id = ?",
-      params: [nowStr, actorId, dbAccountId],
-    },
-    {
-      sql: "UPDATE desktop_devices SET revoked_at = COALESCE(revoked_at, ?), refresh_token_hash = NULL WHERE account_id = ? AND (revoked_at IS NULL OR refresh_token_hash IS NOT NULL)",
-      params: [nowStr, dbAccountId],
-    },
-    {
-      sql: "DELETE FROM test_seat_enrollment_codes WHERE account_id = ?",
-      params: [dbAccountId],
-    },
-    {
-      sql: "DELETE FROM sessions WHERE user_id = ? OR account_id = ?",
-      params: [dbSeatId, dbAccountId],
-    },
-    {
-      sql: "DELETE FROM device_auth_requests WHERE approved_account_id = ?",
-      params: [dbAccountId],
-    },
-    {
-      sql: "INSERT INTO erasure_jobs (id, tenant_id, seat_id, device_ids, stripe_customer_id, created_at, updated_at) VALUES (?, ?, ?, ?, NULL, ?, ?)",
-      params: [jobId, dbAccountId, dbSeatId, JSON.stringify(deviceIds), nowStr, nowStr],
-    },
-    {
-      sql: "INSERT INTO test_seat_events (id, account_id, kind, actor_user_id, device_id, detail, created_at) VALUES (?, ?, 'revoked', ?, NULL, NULL, ?)",
-      params: [eventId, dbAccountId, actorId, nowStr],
-    },
-  ]);
+  let alreadyRevoked = seat.revoked_at !== null && seat.revoked_at !== undefined;
+  let devicesRevoked = 0;
+  let erasureJobInserted = false;
 
-  if (!revokeResults[0] || revokeResults[0].changes === 0) {
-    throw new Error("Test seat not found");
+  if (alreadyRevoked) {
+    const cleanupResults = await client.batch([
+      {
+        sql: "UPDATE desktop_devices SET revoked_at = COALESCE(revoked_at, ?), refresh_token_hash = NULL WHERE account_id = ? AND (revoked_at IS NULL OR refresh_token_hash IS NOT NULL)",
+        params: [nowStr, dbAccountId],
+      },
+      {
+        sql: "DELETE FROM test_seat_enrollment_codes WHERE account_id = ?",
+        params: [dbAccountId],
+      },
+      {
+        sql: "DELETE FROM sessions WHERE user_id = ? OR account_id = ?",
+        params: [dbSeatId, dbAccountId],
+      },
+      {
+        sql: "DELETE FROM device_auth_requests WHERE approved_account_id = ?",
+        params: [dbAccountId],
+      },
+      {
+        sql: "SELECT 1 AS present FROM test_seats WHERE account_id = ? LIMIT 1",
+        params: [dbAccountId],
+      },
+    ]);
+    if ((cleanupResults[4]?.results?.length ?? 0) === 0) {
+      throw new Error("Test seat not found");
+    }
+    devicesRevoked = cleanupResults[0]?.changes ?? 0;
+  } else {
+    const revokeResults = await client.batch([
+      {
+        sql: "UPDATE test_seats SET revoked_at = ?, revoked_by = ? WHERE account_id = ? AND revoked_at IS NULL",
+        params: [nowStr, actorId, dbAccountId],
+      },
+      {
+        sql: "UPDATE desktop_devices SET revoked_at = COALESCE(revoked_at, ?), refresh_token_hash = NULL WHERE account_id = ? AND (revoked_at IS NULL OR refresh_token_hash IS NOT NULL)",
+        params: [nowStr, dbAccountId],
+      },
+      {
+        sql: "DELETE FROM test_seat_enrollment_codes WHERE account_id = ?",
+        params: [dbAccountId],
+      },
+      {
+        sql: "DELETE FROM sessions WHERE user_id = ? OR account_id = ?",
+        params: [dbSeatId, dbAccountId],
+      },
+      {
+        sql: "DELETE FROM device_auth_requests WHERE approved_account_id = ?",
+        params: [dbAccountId],
+      },
+      {
+        sql: `INSERT INTO erasure_jobs (id, tenant_id, seat_id, device_ids, stripe_customer_id, created_at, updated_at)
+              SELECT ?, account_id, user_id, ?, NULL, ?, ?
+                FROM test_seats WHERE account_id = ? AND revoked_at = ?`,
+        params: [jobId, JSON.stringify(deviceIds), nowStr, nowStr, dbAccountId, nowStr],
+      },
+      {
+        sql: `INSERT INTO test_seat_events (id, account_id, kind, actor_user_id, device_id, detail, created_at)
+              SELECT ?, account_id, 'revoked', ?, NULL, NULL, ?
+                FROM test_seats WHERE account_id = ? AND revoked_at = ?`,
+        params: [eventId, actorId, nowStr, dbAccountId, nowStr],
+      },
+      {
+        sql: "SELECT 1 AS present FROM test_seats WHERE account_id = ? LIMIT 1",
+        params: [dbAccountId],
+      },
+    ]);
+
+    const seatUpdated = (revokeResults[0]?.changes ?? 0) > 0;
+    const seatStillPresent = (revokeResults[7]?.results?.length ?? 0) > 0;
+    if (!seatUpdated && !seatStillPresent) {
+      throw new Error("Test seat not found");
+    }
+    alreadyRevoked = !seatUpdated;
+    devicesRevoked = revokeResults[1]?.changes ?? 0;
+    erasureJobInserted = (revokeResults[5]?.changes ?? 0) > 0;
   }
-  const devicesRevoked = revokeResults[1]?.changes ?? 0;
 
   const brain = await notifyBrainForRevoke({
     brainUrl: opts.brainUrl,
@@ -588,13 +632,15 @@ export async function runRevoke(opts, client, fetchImpl = fetch) {
     fetchImpl,
   });
 
-  if (brain.brainNotified) {
-    await client.query("DELETE FROM erasure_jobs WHERE id = ?", [jobId]);
-  } else {
-    await client.query(
-      "UPDATE erasure_jobs SET device_ids = ?, attempts = attempts + 1, last_error = ?, updated_at = ? WHERE id = ?",
-      [JSON.stringify(brain.failedDeviceIds), brain.reason ?? "brain", nowStr, jobId],
-    );
+  if (erasureJobInserted) {
+    if (brain.brainNotified) {
+      await client.query("DELETE FROM erasure_jobs WHERE id = ?", [jobId]);
+    } else {
+      await client.query(
+        "UPDATE erasure_jobs SET device_ids = ?, attempts = attempts + 1, last_error = ?, updated_at = ? WHERE id = ?",
+        [JSON.stringify(brain.failedDeviceIds), brain.reason ?? "brain", nowStr, jobId],
+      );
+    }
   }
 
   return {

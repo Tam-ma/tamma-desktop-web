@@ -622,10 +622,10 @@ describe("test-seat-ops: atomic D1 batch end-to-end with TestD1 and Worker route
       brain_notified: true,
     });
 
-    // 1 lookup batch (2 SELECTs) + 1 atomic mutating batch (7 statements) + 1 post-Brain DELETE erasure_jobs.
+    // 1 lookup batch (2 SELECTs) + 1 atomic mutating batch (8 statements) + 1 post-Brain DELETE erasure_jobs.
     expect(requests).toHaveLength(3);
     expect(requests[0]!.body.batch).toHaveLength(2);
-    expect(requests[1]!.body.batch).toHaveLength(7);
+    expect(requests[1]!.body.batch).toHaveLength(8);
     expect(requests[2]!.body.sql).toContain("DELETE FROM erasure_jobs");
     for (const req of requests) {
       const items = req.body.batch ?? [{ params: req.body.params ?? [] }];
@@ -658,7 +658,11 @@ describe("test-seat-ops: atomic D1 batch end-to-end with TestD1 and Worker route
     );
     expect(refreshAfter.status).toBe(401);
 
-    // Idempotent second revoke: reports already_revoked: true and devices_revoked: 0.
+    // Idempotent second revoke: reports already_revoked: true, devices_revoked: 0, and inserts no duplicate job/event.
+    const revokedEventsBefore = h.db.get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM test_seat_events WHERE account_id = ? AND kind = 'revoked'",
+      made.account_id,
+    )!.n;
     const again = await runRevoke(
       {
         accountId: made.account_id,
@@ -671,6 +675,57 @@ describe("test-seat-ops: atomic D1 batch end-to-end with TestD1 and Worker route
       h.mock.fetch,
     );
     expect(again).toMatchObject({ revoked: true, already_revoked: true, devices_revoked: 0, brain_notified: true });
+    expect(h.db.get("SELECT COUNT(*) AS n FROM erasure_jobs WHERE tenant_id = ?", made.account_id)).toEqual({ n: 0 });
+    expect(
+      h.db.get("SELECT COUNT(*) AS n FROM test_seat_events WHERE account_id = ? AND kind = 'revoked'", made.account_id),
+    ).toEqual({ n: revokedEventsBefore });
+  });
+
+  it("revoke leaves zero rows in erasure_jobs and test_seat_events if the seat is deleted between lookup and write batches", async () => {
+    const h = await createHarness();
+    const { client: baseClient } = createSqliteD1HttpClient(h.db);
+    const hex = createHash("sha256").update(`tse_${randomToken(32)}`, "utf8").digest("hex");
+    const made = await runMake({ label: "bench-delete-race", plan: "paid", codeSha256Hex: hex, actor: "ci", now: h.clock.now }, baseClient);
+
+    let brainCalled = false;
+    h.mock.on("https://brain.test/", () => {
+      brainCalled = true;
+      return json({ erased: true, logged: true });
+    });
+
+    // Simulate the seat being deleted immediately after the lookup batch returns.
+    let batchCount = 0;
+    const racingClient = {
+      query: baseClient.query.bind(baseClient),
+      async batch(statements: Parameters<typeof baseClient.batch>[0]) {
+        batchCount++;
+        const res = await baseClient.batch(statements);
+        if (batchCount === 1) {
+          h.db.raw.prepare("DELETE FROM users WHERE id = ?").run(made.seat_id);
+        }
+        return res;
+      },
+    };
+
+    const eventsBefore = h.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM test_seat_events WHERE account_id = ?", made.account_id)!.n;
+    await expect(
+      runRevoke(
+        {
+          accountId: made.account_id,
+          actor: "ops",
+          now: h.clock.now + 500,
+          brainUrl: "https://brain.test",
+          brainToken: "brain-admin-test",
+        },
+        racingClient,
+        h.mock.fetch,
+      ),
+    ).rejects.toThrow(/not found/i);
+
+    expect(brainCalled).toBe(false);
+    expect(h.db.get("SELECT COUNT(*) AS n FROM erasure_jobs WHERE tenant_id = ?", made.account_id)).toEqual({ n: 0 });
+    expect(h.db.get("SELECT COUNT(*) AS n FROM test_seat_events WHERE account_id = ? AND kind = 'revoked'", made.account_id)).toEqual({ n: 0 });
+    expect(h.db.get("SELECT COUNT(*) AS n FROM test_seat_events WHERE account_id = ?", made.account_id)).toEqual({ n: eventsBefore });
   });
 
   it("revoke keeps erasure_jobs pending when tamma-brain is unreachable, omits logged:true, or secrets are missing", async () => {
