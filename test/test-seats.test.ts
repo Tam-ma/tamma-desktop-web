@@ -109,7 +109,7 @@ describe("test seats: making them", () => {
     const made = (await res.json()) as { account_id: string; seat_id: string; test_seat: boolean };
     expect(made.test_seat).toBe(true);
     // No GitHub (or any) identity, an undeliverable address, the plan's entitlement.
-    expect(t.h.db.get("SELECT COUNT(*) AS n FROM oauth_identities WHERE user_id = ?", made.seat_id)).toEqual({ n: 0 });
+    expect(t.h.db.get("SELECT COUNT(*) AS n FROM login_methods WHERE user_id = ?", made.seat_id)).toEqual({ n: 0 });
     const user = t.h.db.get<{ email: string }>("SELECT email FROM users WHERE id = ?", made.seat_id)!;
     expect(user.email.endsWith("@test-seat.invalid")).toBe(true);
     expect(t.h.db.get("SELECT seat_tier, tamma_ai_enabled, stripe_customer_id FROM accounts WHERE id = ?", made.account_id)).toEqual({

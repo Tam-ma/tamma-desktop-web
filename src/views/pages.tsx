@@ -4,6 +4,7 @@ import { t, type Locale, type MessageKey } from "./i18n";
 import { Layout, type PageProps } from "./layout";
 import type { ActionLevelsDoc } from "../lib/action-levels";
 import { ActionLevelsSection, type ActionLevelsNotice } from "./action-levels";
+import type { LoginMethodRow } from "../lib/users";
 
 const tierKey: Record<SeatTier, MessageKey> = {
   free: "plan.free",
@@ -203,6 +204,10 @@ export function LoginPage(
     github: boolean;
     google: boolean;
     email: boolean;
+    /** Display name of the configured OpenID Connect sign-in service; null when not configured. */
+    oidc: string | null;
+    /** Offer the OIDC service for a fresh sign-in (it is one of this account's methods). */
+    oidcFresh: boolean;
   },
 ) {
   const tr = (k: MessageKey) => t(props.locale, k);
@@ -226,6 +231,11 @@ export function LoginPage(
           </p>
         ) : null}
         <div class="stack">
+          {props.oidc && (!props.reauth || props.oidcFresh) ? (
+            <a class="btn primary block" href={`/auth/oidc/start${q}`}>
+              {tr("login.oidc").replace("{name}", props.oidc)}
+            </a>
+          ) : null}
           {/* GitHub can't be asked to check the person again, so it isn't offered for a fresh sign-in. */}
           {props.github && !props.reauth ? (
             <a class="btn block" href={`/auth/github/start${q}`}>
@@ -369,8 +379,106 @@ export interface DeviceRow {
   created_at: number;
 }
 
+export type MethodsNotice = "linked" | "already" | "taken" | "limit" | "removed" | "last" | "fresh" | null;
+
+export interface SignInMethodsView {
+  methods: LoginMethodRow[];
+  notice: MethodsNotice;
+  /** Providers that can be linked here; `oidc` is the configured service's display name. */
+  connect: { github: boolean; google: boolean; oidc: string | null };
+  /** Removing needs a fresh sign-in. */
+  canRemove: boolean;
+}
+
+const methodNotice: Record<Exclude<MethodsNotice, null>, MessageKey> = {
+  linked: "account.methods.n.linked",
+  already: "account.methods.n.already",
+  taken: "account.methods.n.taken",
+  limit: "account.methods.n.limit",
+  removed: "account.methods.n.removed",
+  last: "account.methods.n.last",
+  fresh: "account.methods.n.fresh",
+};
+
+function SignInMethodsSection(props: { locale: Locale; csrf: string; view: SignInMethodsView }) {
+  const tr = (k: MessageKey) => t(props.locale, k);
+  const { methods, notice, connect, canRemove } = props.view;
+  const label = (kind: LoginMethodRow["kind"]) => (kind === "oidc" ? (connect.oidc ?? "OpenID") : tr(`account.methods.${kind}`));
+  const has = (kind: LoginMethodRow["kind"]) => methods.some((m) => m.kind === kind);
+  const ok = notice === "linked" || notice === "removed" || notice === "already";
+  return (
+    <section class="panel" id="sign-in-methods">
+      <h2>{tr("account.methods")}</h2>
+      <p class="muted-text">{tr("account.methods.lead")}</p>
+      {notice ? (
+        <p class={ok ? "notice ok" : "notice warn"} role="status" data-methods-notice={notice}>
+          {tr(methodNotice[notice])}
+        </p>
+      ) : null}
+      <ul class="devices">
+        {methods.map((m) => (
+          <li data-method={m.kind}>
+            <div>
+              <strong>{label(m.kind)}</strong>
+              {m.email ? <code dir="ltr">{m.email}</code> : null}
+              <small>
+                {tr("account.methods.added")}: {fmtDate(props.locale, m.created_at)}
+              </small>
+            </div>
+            {methods.length > 1 && canRemove ? (
+              <form method="post" action={`/api/v1/account/login-methods/${encodeURIComponent(m.id)}/remove`} data-confirm>
+                <input type="hidden" name="csrf_token" value={props.csrf} />
+                <button class="btn danger small" type="submit">
+                  {tr("account.methods.remove")}
+                </button>
+              </form>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+      {methods.length > 1 && !canRemove ? (
+        <p class="muted-text">
+          <a href="/login?reauth=1&next=%2Faccount%23sign-in-methods">{tr("account.methods.removeNeedsFresh")}</a>
+        </p>
+      ) : null}
+      <div class="row">
+        {connect.oidc && !has("oidc") ? (
+          <form method="post" action="/auth/oidc/link">
+            <input type="hidden" name="csrf_token" value={props.csrf} />
+            <button class="btn" type="submit">
+              {tr("account.methods.connect").replace("{name}", connect.oidc)}
+            </button>
+          </form>
+        ) : null}
+        {connect.github && !has("github") ? (
+          <form method="post" action="/auth/github/link">
+            <input type="hidden" name="csrf_token" value={props.csrf} />
+            <button class="btn" type="submit">
+              {tr("account.methods.connect").replace("{name}", "GitHub")}
+            </button>
+          </form>
+        ) : null}
+        {connect.google && !has("google") ? (
+          <form method="post" action="/auth/google/link">
+            <input type="hidden" name="csrf_token" value={props.csrf} />
+            <button class="btn" type="submit">
+              {tr("account.methods.connect").replace("{name}", "Google")}
+            </button>
+          </form>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
 export function AccountPage(
-  props: PageProps & { devices: DeviceRow[]; deleteError?: boolean; actionLevels: ActionLevelsDoc; actionLevelsNotice: ActionLevelsNotice },
+  props: PageProps & {
+    devices: DeviceRow[];
+    deleteError?: boolean;
+    actionLevels: ActionLevelsDoc;
+    actionLevelsNotice: ActionLevelsNotice;
+    signInMethods: SignInMethodsView;
+  },
 ) {
   const tr = (k: MessageKey) => t(props.locale, k);
   const s = props.session!;
@@ -410,6 +518,8 @@ export function AccountPage(
           ) : null}
         </div>
       </section>
+
+      <SignInMethodsSection locale={props.locale} csrf={s.csrfToken} view={props.signInMethods} />
 
       <section class="panel">
         <h2>{tr("account.devices")}</h2>

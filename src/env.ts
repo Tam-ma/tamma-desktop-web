@@ -41,6 +41,22 @@ export interface Env {
   DOWNLOAD_BASE_URL?: string;
   /** Link to the separate Tamma SaaS product. */
   TAMMA_SAAS_URL?: string;
+  /**
+   * OpenID Connect sign-in service (an OpenAuth issuer, e.g. Hamza Labs
+   * Auth), used with PKCE; confidential when OIDC_CLIENT_SECRET is set.
+   * Sign-in with it is offered only when issuer and client id are both set.
+   * The issuer is an https origin (plus optional path), no trailing slash.
+   */
+  OIDC_ISSUER?: string;
+  OIDC_CLIENT_ID?: string;
+  /** Name shown on the button, e.g. "Hamza Labs". Defaults to "your Tamma ID". */
+  OIDC_DISPLAY_NAME?: string;
+  /** The service's per-client theme id, sent as `theme` on authorize (≤128 chars). Optional. */
+  OIDC_THEME?: string;
+  /** Tamma Desktop's public client id at the service. Unset = Desktop keeps the portal device flow. */
+  OIDC_DESKTOP_CLIENT_ID?: string;
+  /** "on" = Desktop may also use the loopback redirect (127.0.0.1). Off by default. */
+  OIDC_DESKTOP_LOOPBACK?: string;
 
   // ---- secrets (wrangler secret put) ----
   SEAT_SIGNING_KEYS_JSON?: string;
@@ -49,6 +65,8 @@ export interface Env {
   GITHUB_CLIENT_SECRET?: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
+  /** Set = this site is a confidential client of the OIDC service (HTTP Basic at its token endpoint). */
+  OIDC_CLIENT_SECRET?: string;
   STRIPE_SECRET_KEY?: string;
   STRIPE_WEBHOOK_SECRET?: string;
   STRIPE_PRICE_PRO?: string;

@@ -1,6 +1,11 @@
 /**
- * Standalone Tamma Desktop sign-in: GitHub OAuth (PKCE), Google OIDC (PKCE)
- * and email magic links. No coupling to Tamma SaaS identities.
+ * Standalone Tamma Desktop sign-in. Every method is a login method linked to
+ * an account (src/lib/users.ts); accounts are never merged by email.
+ *
+ * - An OpenID Connect sign-in service (OpenAuth issuer, e.g. the Al Ummah
+ *   auth service) as a public client: authorization code + PKCE S256.
+ * - GitHub OAuth (PKCE), Google OIDC (PKCE) and email magic links.
+ * - `POST /auth/:provider/link`: the signed-in person links another method.
  */
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
@@ -12,7 +17,18 @@ import { senderFromEnv } from "../lib/email";
 import { googleFreshAuthAt } from "../lib/google-id-token";
 import { isFormRequest, readFields, str } from "../lib/http";
 import { createSession, csrfOk, destroySession, secureCookieOptions } from "../lib/session";
-import { upsertUser } from "../lib/users";
+import { authorizeUrl, OidcDiscoveryError, oidcConfig, oidcProfile } from "../lib/oidc";
+import { OidcTokenError } from "../lib/oidc-jwt";
+import {
+  EMAIL_ISSUER,
+  GITHUB_ISSUER,
+  GOOGLE_ISSUER,
+  linkMethod,
+  signInWithMethod,
+  type LinkResult,
+  type MethodKind,
+  type SignInResult,
+} from "../lib/users";
 import { isOpaqueToken, normalizeEmail, safeRedirect } from "../lib/validate";
 import type { MessageKey } from "../views/i18n";
 import { ErrorPage } from "../views/pages";
@@ -24,11 +40,12 @@ export const MAGIC_LINK_TTL_MS = 15 * 60 * 1000;
 const MAGIC_LINK_MAX_PER_WINDOW = 5;
 const USER_AGENT = "tamma-desktop-web";
 
-type Provider = "github" | "google";
+type Provider = "github" | "google" | "oidc";
 
 interface ProviderProfile {
   providerUserId: string;
-  email: string;
+  /** Only an email the provider marks verified. */
+  email: string | null;
   displayName: string | null;
   avatarUrl: string | null;
   /** When the person actively signed in, if the provider proves it was recent (Google `auth_time`); else null. */
@@ -45,7 +62,7 @@ function errorPage(c: Ctx, key: MessageKey, status: 400 | 403 | 503 = 400) {
   return renderPage(c, ErrorPage({ ...pageProps(c), message: key }), status);
 }
 
-function providerCreds(c: Ctx, p: Provider): { id: string; secret: string } | null {
+function providerCreds(c: Ctx, p: "github" | "google"): { id: string; secret: string } | null {
   const id = p === "github" ? c.env.GITHUB_CLIENT_ID : c.env.GOOGLE_CLIENT_ID;
   const secret = p === "github" ? c.env.GITHUB_CLIENT_SECRET : c.env.GOOGLE_CLIENT_SECRET;
   return id && secret ? { id, secret } : null;
@@ -90,9 +107,9 @@ async function githubProfile(c: Ctx, code: string, verifier: string): Promise<Pr
   const user = (await userRes.json()) as { id?: number; login?: string; name?: string | null; avatar_url?: string };
   const emails = (await emailsRes.json()) as Array<{ email?: string; primary?: boolean; verified?: boolean }>;
   if (typeof user.id !== "number" || !Array.isArray(emails)) throw new OAuthError("error.oauth");
-  const primary = emails.find((e) => e.primary && e.verified) ?? emails.find((e) => e.verified);
+  // Only an email GitHub marks verified counts, and only to start a new account.
+  const primary = emails.find((e) => e.primary && e.verified === true) ?? emails.find((e) => e.verified === true);
   const email = normalizeEmail(primary?.email);
-  if (!email) throw new OAuthError("error.unverified");
   return {
     providerUserId: String(user.id),
     email,
@@ -134,7 +151,6 @@ async function googleProfile(c: Ctx, code: string, verifier: string): Promise<Pr
   if (typeof info.sub !== "string" || info.sub.length === 0 || info.sub.length > 255) throw new OAuthError("error.oauth");
   const verified = info.email_verified === true || info.email_verified === "true";
   const email = verified ? normalizeEmail(info.email) : null;
-  if (!email) throw new OAuthError("error.unverified");
   return {
     providerUserId: info.sub,
     email,
@@ -165,23 +181,43 @@ function safeHttpsUrl(u: unknown): string | null {
 
 export const authRoutes = new Hono<AppEnv>();
 
-for (const provider of ["github", "google"] as const) {
-  authRoutes.get(`/${provider}/start`, async (c) => {
-    const creds = providerCreds(c, provider);
-    if (!creds) return errorPage(c, "error.unconfigured", 503);
-    const now = c.var.deps.now();
-    const state = randomToken(32);
-    const verifier = randomToken(48);
-    const redirectTo = safeRedirect(c.req.query("redirect_to") ?? c.req.query("next"));
-    await c.env.DB.prepare("DELETE FROM oauth_states WHERE expires_at <= ?").bind(now).run();
-    await c.env.DB.prepare(
-      "INSERT INTO oauth_states (state_hash, provider, code_verifier, redirect_to, expires_at) VALUES (?, ?, ?, ?, ?)",
-    )
-      .bind(await sha256B64url(state), provider, verifier, redirectTo, now + OAUTH_STATE_TTL_MS)
-      .run();
-    setCookie(c, OAUTH_STATE_COOKIE, state, secureCookieOptions(OAUTH_STATE_TTL_MS / 1000));
+const PROVIDERS = ["github", "google", "oidc"] as const;
 
-    const challenge = await pkceChallenge(verifier);
+function providerConfigured(c: Ctx, p: Provider): boolean {
+  return p === "oidc" ? oidcConfig(c.env) !== null : providerCreds(c, p) !== null;
+}
+
+function methodOf(c: Ctx, p: Provider): { kind: MethodKind; issuer: string } {
+  if (p === "github") return { kind: "github", issuer: GITHUB_ISSUER };
+  if (p === "google") return { kind: "google", issuer: GOOGLE_ISSUER };
+  return { kind: "oidc", issuer: oidcConfig(c.env)!.issuer };
+}
+
+/** Store a single-use state (and, for linking, who is linking) and redirect to the provider. */
+async function beginOAuth(c: Ctx, provider: Provider, redirectTo: string, opts: { reauth: boolean; linkUserId: string | null }) {
+  const now = c.var.deps.now();
+  const state = randomToken(32);
+  const verifier = randomToken(48);
+  await c.env.DB.prepare("DELETE FROM oauth_states WHERE expires_at <= ?").bind(now).run();
+  await c.env.DB.prepare(
+    "INSERT INTO oauth_states (state_hash, provider, code_verifier, redirect_to, link_user_id, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+  )
+    .bind(await sha256B64url(state), provider, verifier, redirectTo, opts.linkUserId, now + OAUTH_STATE_TTL_MS)
+    .run();
+  setCookie(c, OAUTH_STATE_COOKIE, state, secureCookieOptions(OAUTH_STATE_TTL_MS / 1000));
+
+  const challenge = await pkceChallenge(verifier);
+  let url: string;
+  if (provider === "oidc") {
+    try {
+      url = await authorizeUrl(c, oidcConfig(c.env)!, { redirectUri: callbackUrl(c, provider), state, challenge, reauth: opts.reauth });
+    } catch (e) {
+      // Discovery failed or didn't match the issuer: fail closed.
+      console.error(`oauth oidc start failed${e instanceof OidcDiscoveryError ? `: ${e.code}` : ""}`);
+      return errorPage(c, "error.oauth", 503);
+    }
+  } else {
+    const creds = providerCreds(c, provider)!;
     const params =
       provider === "github"
         ? new URLSearchParams({
@@ -202,16 +238,48 @@ for (const provider of ["github", "google"] as const) {
             code_challenge: challenge,
             code_challenge_method: "S256",
             // A fresh sign-in (`reauth=1`) makes Google ask for the password again.
-            ...(c.req.query("reauth") === "1" ? { prompt: "login", max_age: "0" } : { prompt: "select_account" }),
+            ...(opts.reauth ? { prompt: "login", max_age: "0" } : { prompt: "select_account" }),
           });
     const base =
       provider === "github" ? "https://github.com/login/oauth/authorize" : "https://accounts.google.com/o/oauth2/v2/auth";
-    c.header("Cache-Control", "no-store");
-    return c.redirect(`${base}?${params.toString()}`, 302);
+    url = `${base}?${params.toString()}`;
+  }
+  c.header("Cache-Control", "no-store");
+  return c.redirect(url, 302);
+}
+
+const LINK_NOTICE: Record<LinkResult, string> = {
+  linked: "linked",
+  already_linked: "already",
+  taken: "taken",
+  kind_limit: "limit",
+};
+
+function signInRefused(c: Ctx, r: Extract<SignInResult, { ok: false }>) {
+  return r.reason === "email_in_use" ? errorPage(c, "error.emailInUse", 403) : errorPage(c, "error.unverified", 400);
+}
+
+for (const provider of PROVIDERS) {
+  authRoutes.get(`/${provider}/start`, async (c) => {
+    if (!providerConfigured(c, provider)) return errorPage(c, "error.unconfigured", 503);
+    const redirectTo = safeRedirect(c.req.query("redirect_to") ?? c.req.query("next"));
+    return beginOAuth(c, provider, redirectTo, { reauth: c.req.query("reauth") === "1", linkUserId: null });
+  });
+
+  // Link another method to the signed-in account. A POST with the CSRF token,
+  // so no other site can start it; the callback checks the same person is
+  // still signed in.
+  authRoutes.post(`/${provider}/link`, async (c) => {
+    const session = c.var.session;
+    if (!session) return c.redirect("/login?next=%2Faccount", 303);
+    const fields = await readFields(c);
+    if (!csrfOk(c, session, fields)) return errorPage(c, "error.state", 403);
+    if (!providerConfigured(c, provider)) return errorPage(c, "error.unconfigured", 503);
+    return beginOAuth(c, provider, "/account", { reauth: false, linkUserId: session.userId });
   });
 
   authRoutes.get(`/${provider}/callback`, async (c) => {
-    if (!providerCreds(c, provider)) return errorPage(c, "error.unconfigured", 503);
+    if (!providerConfigured(c, provider)) return errorPage(c, "error.unconfigured", 503);
     const state = c.req.query("state") ?? "";
     const code = c.req.query("code") ?? "";
     const cookieState = getCookie(c, OAUTH_STATE_COOKIE) ?? "";
@@ -222,28 +290,49 @@ for (const provider of ["github", "google"] as const) {
     }
     // 2. ...and be an unexpired, single-use server-side record for this provider.
     const row = await c.env.DB.prepare(
-      "DELETE FROM oauth_states WHERE state_hash = ? AND provider = ? AND expires_at > ? RETURNING code_verifier, redirect_to",
+      "DELETE FROM oauth_states WHERE state_hash = ? AND provider = ? AND expires_at > ? RETURNING code_verifier, redirect_to, link_user_id",
     )
       .bind(await sha256B64url(state), provider, c.var.deps.now())
-      .first<{ code_verifier: string; redirect_to: string | null }>();
+      .first<{ code_verifier: string; redirect_to: string | null; link_user_id: string | null }>();
     if (!row) return errorPage(c, "error.state");
-    if (code.length === 0 || code.length > 512 || c.req.query("error")) return errorPage(c, "error.oauth");
+    if (code.length === 0 || code.length > 2048 || c.req.query("error")) return errorPage(c, "error.oauth");
+    // 3. Linking: the person who started it must still be signed in here.
+    const session = c.var.session;
+    if (row.link_user_id !== null && (!session || session.userId !== row.link_user_id)) {
+      return errorPage(c, "error.linkSession", 403);
+    }
 
     let profile: ProviderProfile;
     try {
       profile =
         provider === "github"
           ? await githubProfile(c, code, row.code_verifier)
-          : await googleProfile(c, code, row.code_verifier);
+          : provider === "google"
+            ? await googleProfile(c, code, row.code_verifier)
+            : await oidcProfile(c, code, row.code_verifier, callbackUrl(c, provider));
     } catch (e) {
       if (e instanceof OAuthError) return errorPage(c, e.messageKey);
-      console.error(`oauth ${provider} exchange failed`);
+      // Closed codes only: never a token, email or provider message.
+      const code = e instanceof OidcTokenError || e instanceof OidcDiscoveryError ? `: ${e.code}` : "";
+      console.error(`oauth ${provider} exchange failed${code}`);
       return errorPage(c, "error.oauth");
     }
     const now = c.var.deps.now();
-    const { freshAuthAt, ...identity } = profile;
-    const { userId, accountId } = await upsertUser(c.env.DB, { ...identity, provider }, now);
-    await createSession(c, userId, accountId, freshAuthAt);
+    const method = {
+      ...methodOf(c, provider),
+      subject: profile.providerUserId,
+      email: profile.email,
+      displayName: profile.displayName,
+      avatarUrl: profile.avatarUrl,
+    };
+
+    if (row.link_user_id !== null) {
+      const result = await linkMethod(c.env.DB, row.link_user_id, method, now);
+      return c.redirect(`/account?methods=${LINK_NOTICE[result]}#sign-in-methods`, 302);
+    }
+    const result = await signInWithMethod(c.env.DB, method, now);
+    if (!result.ok) return signInRefused(c, result);
+    await createSession(c, result.userId, result.accountId, profile.freshAuthAt);
     return c.redirect(safeRedirect(row.redirect_to), 302);
   });
 }
@@ -304,10 +393,22 @@ authRoutes.get("/magic-link/verify", async (c) => {
     .bind(now, await sha256B64url(token), now)
     .first<{ email: string; redirect_to: string | null; created_at: number }>();
   if (!row) return errorPage(c, "error.magic");
-  const { userId, accountId } = await upsertUser(c.env.DB, { email: row.email }, now);
   // Using a single-use link from the inbox proves the person is present: a fresh sign-in,
   // dated from when the link was sent so an old unused link can't stretch the window.
-  await createSession(c, userId, accountId, Math.min(row.created_at, now));
+  const freshAt = Math.min(row.created_at, now);
+  const session = c.var.session;
+  if (session && session.email === row.email) {
+    // A fresh sign-in by the signed-in person, to their own account's verified address.
+    await createSession(c, session.userId, session.accountId, freshAt);
+    return c.redirect(safeRedirect(row.redirect_to), 302);
+  }
+  const result = await signInWithMethod(
+    c.env.DB,
+    { kind: "email", issuer: EMAIL_ISSUER, subject: row.email, email: row.email },
+    now,
+  );
+  if (!result.ok) return signInRefused(c, result);
+  await createSession(c, result.userId, result.accountId, freshAt);
   return c.redirect(safeRedirect(row.redirect_to), 302);
 });
 

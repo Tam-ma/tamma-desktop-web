@@ -108,9 +108,9 @@ id. Never an email, a code, a key or a token.
 
 ## Data
 
-Migration `0005_test_seats.sql` adds `test_seats`,
+Migration `0006_test_seats.sql` adds `test_seats`,
 `test_seat_enrollment_codes` and `test_seat_events`. It does not change any
 existing table. A test seat is still an ordinary `users` + `accounts` pair, so
 every seat check works unchanged. Its `users.email` is a random
 `@test-seat.invalid` address (reserved, never deliverable), it has no row in
-`oauth_identities`, and no browser session can ever load for it.
+`login_methods` (no way to sign in), and no browser session can ever load for it.

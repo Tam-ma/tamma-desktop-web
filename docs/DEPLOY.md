@@ -48,6 +48,77 @@ default 900), `EMAIL_FROM`, `DOWNLOAD_BASE_URL`, `TAMMA_SAAS_URL` and
 optionally `PUBLIC_ORIGIN`. Set `PUBLIC_ORIGIN` once a custom domain is
 attached. OAuth callbacks and device `verification_uri` are built from it.
 
+### Sign-in service (OpenID Connect, no GitHub needed)
+
+Sign-in without GitHub comes from an OpenAuth sign-in service, for example
+Hamza Labs Auth or the Al Ummah auth service. That service offers email
+codes, passwords and passkeys. Everything is config, so it can be its own
+deployment, a tenant of a shared one, or a shared host. No host is written
+in the code. The new sign-in stays off, and the login page shows only
+today's methods, until `OIDC_ISSUER` and `OIDC_CLIENT_ID` are set.
+
+Tamma is two clients at the service:
+
+| Client | Kind | Flows |
+| --- | --- | --- |
+| this site (`OIDC_CLIENT_ID`) | confidential when `OIDC_CLIENT_SECRET` is set, else public | authorization code + PKCE S256; the secret goes by HTTP Basic |
+| Tamma Desktop (`OIDC_DESKTOP_CLIENT_ID`) | public | device code (RFC 8628) first; loopback `127.0.0.1` only when `OIDC_DESKTOP_LOOPBACK=on` |
+
+| Setting | Kind | What it is |
+| --- | --- | --- |
+| `OIDC_ISSUER` | var | The issuer URL: https, no trailing slash, exactly the token's `iss` (e.g. `https://auth.example.com`). |
+| `OIDC_CLIENT_ID` | var | This site's client id. It must equal `aud` on its tokens. |
+| `OIDC_CLIENT_SECRET` | **secret** | This site's client secret. Never in the repo. Put it in the `production` GitHub environment as `OIDC_CLIENT_SECRET`; the deploy syncs it (or `wrangler secret put`). |
+| `OIDC_DISPLAY_NAME` | var | Button text, e.g. `Hamza Labs` ("Continue with …"). Optional. |
+| `OIDC_THEME` | var | The service's per-client theme id, sent as `theme` on authorize. Optional. |
+| `OIDC_DESKTOP_CLIENT_ID` | var | Tamma Desktop's public client id. Unset = Desktop keeps the portal device flow. |
+| `OIDC_DESKTOP_LOOPBACK` | var | `on` lets Desktop use the loopback redirect. Off by default. |
+
+Register at the service:
+
+- **web:** redirect URI `https://<origin>/auth/oidc/callback`, exactly;
+  grant `authorization_code`.
+- **Desktop:** grants `device_code` and `refresh_token`; no secret. The
+  loopback redirect is needed only if `OIDC_DESKTOP_LOOPBACK=on`.
+
+How it works:
+
+- Endpoints come from `<issuer>/.well-known/openid-configuration`. The
+  document must name the same issuer, and every endpoint must be https on the
+  issuer's host. Otherwise sign-in fails closed.
+- Access tokens are ES256, checked against the JWKS: `iss`, `aud` equal to
+  the right client id, `exp` with 60 s leeway, and `type: "user"` with
+  `mode: "access"`.
+- An unknown `kid` re-reads the JWKS, at most every 30 s. If the JWKS can't
+  be fetched, sign-in fails closed.
+- Accounts key on the pair (issuer, `properties.id`), never `sub`, because
+  `sub` changes when the email or roles do. The issuer is part of the key, so
+  stage, QA and production issuers can coexist. Changing `OIDC_ISSUER` makes
+  new identities rather than reusing the old ones.
+- **This site** keeps its own session. It stores none of the service's tokens.
+- **Desktop** signs in at the service itself and keeps the service's refresh
+  token in the OS keychain only. It sends the short-lived access token to
+  `POST /api/v1/device/oidc/exchange`, where each token is used once (`jti`).
+  It gets back a Tamma seat and device refresh token, exactly like the portal
+  device flow. Desktop reads `GET /api/v1/sign-in/config` to learn the issuer
+  and its client id.
+- Seats are unchanged: the service only proves who the person is, and this
+  site still issues its own session and Brain seat JWTs.
+- A fresh sign-in (action levels) sends `prompt=login&max_age=0` and trusts the token's `auth_time`.
+
+### Login methods and linking
+
+An account has one or more login methods: GitHub, the sign-in service, Google
+or an email link (`login_methods`, migration 0005). Accounts are never matched
+or merged by email:
+
+- A new identity creates a new account.
+- If its email already belongs to an account, the sign-in is refused, and the
+  person is told to sign in as before and link it.
+- Linking ("Connect …" on `/account`) needs the signed-in person to verify the
+  new method in the same browser.
+- Removing a method needs a fresh sign-in, and the last method always stays.
+
 ### Seat signing keys
 
 ```sh
@@ -160,7 +231,7 @@ production.
 ## Action levels
 
 - Migration `0003_action_levels.sql` adds the per-account action-levels document, its audit events, the Desktop confirmation requests and the used device-proof ids. Migration `0004_session_fresh_auth.sql` adds a nullable `sessions.fresh_auth_at` (when the person last proved they are present; used for fresh sign-in). The deploy workflow applies both before the Worker is deployed. They only add tables and a nullable column, so the Worker before this change keeps working against the migrated database. Existing sessions start as not fresh.
-- Migration `0005_test_seats.sql` adds the test-seat tables (`test_seats`, `test_seat_enrollment_codes`, `test_seat_events`). It changes no existing table, so the Worker before it keeps working. Deploy tamma-brain first, so it knows the `test_seat` claim before the first test seat token exists. See [TEST-SEATS.md](TEST-SEATS.md).
+- Migration `0006_test_seats.sql` adds the test-seat tables (`test_seats`, `test_seat_enrollment_codes`, `test_seat_events`). It changes no existing table, so the Worker before it keeps working. Deploy tamma-brain first, so it knows the `test_seat` claim before the first test seat token exists. See [TEST-SEATS.md](TEST-SEATS.md).
 - Fresh sign-in with Google fetches Google's signing keys from `https://www.googleapis.com/oauth2/v3/certs` on each Google sign-in.
 - No new secrets or settings. The contract for Tamma Desktop is [ACTION-LEVELS.md](ACTION-LEVELS.md).
 - When the action matrix changes, regenerate `src/lib/action-matrix.gen.ts` with `scripts/gen-action-matrix.py` (see ACTION-LEVELS.md) and deploy.
