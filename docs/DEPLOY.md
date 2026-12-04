@@ -68,7 +68,7 @@ Tamma is two clients at the service:
 | --- | --- | --- |
 | `OIDC_ISSUER` | var | The issuer URL: https, no trailing slash, exactly the token's `iss` (e.g. `https://auth.example.com`). |
 | `OIDC_CLIENT_ID` | var | This site's client id. It must equal `aud` on its tokens. |
-| `OIDC_CLIENT_SECRET` | **secret** | This site's client secret. Never in the repo. Put it in the `production` GitHub environment as `OIDC_CLIENT_SECRET`; the deploy syncs it (or `wrangler secret put`). |
+| `OIDC_CLIENT_SECRET` | **secret** | This site's client secret. Store it as `OIDC_CLIENT_SECRET` in the target GitHub Environment for the deploy to sync. |
 | `OIDC_DISPLAY_NAME` | var | Button text, e.g. `Hamza Labs` ("Continue with …"). Optional. |
 | `OIDC_THEME` | var | The service's per-client theme id, sent as `theme` on authorize. Optional. |
 | `OIDC_DESKTOP_CLIENT_ID` | var | Tamma Desktop's public client id. Unset = Desktop keeps the portal device flow. |
@@ -240,6 +240,57 @@ Entitlement rules (stored D1 billing columns vs. effective minted JWT claims):
 
 ## 4. Deploy
 
+The **Deploy Cloudflare Worker & D1** workflow uses the selected GitHub
+Environment's variables and secrets. Pushes to `main` and `v*` tags deploy
+to `production`, which is also available by manual dispatch. The production
+Worker and D1 database are both named `tamma-desktop-web`. The default
+production domain is `desktop.tamma.dev`.
+
+The workflow resolves or creates the target D1 database and generates a
+temporary Wrangler config for migrations, deployment, and secret sync.
+The tracked `wrangler.jsonc` stays available for local use. Non-empty OIDC
+variables from the GitHub Environment are copied into the generated config.
+
+### QA
+
+Manually run the deploy workflow with `environment: qa`. This selects the
+GitHub Environment `qa`, the Worker `tamma-desktop-web-qa`, and the D1
+database `tamma-desktop-web-qa`. The default domain is `desktop.qa.tamma.dev`
+and the default public origin is `https://desktop.qa.tamma.dev`. Both public
+deployments use `ENVIRONMENT=production` to enable production runtime safeguards.
+
+Configure these variables in the GitHub Environment `qa`.
+
+| Variable | QA setting |
+| --- | --- |
+| `OIDC_ISSUER` and `OIDC_CLIENT_ID` | Required for OIDC sign-in. Use the QA issuer and its web client. |
+| `OIDC_DESKTOP_CLIENT_ID` | Required for Desktop sign-in directly through the QA issuer. |
+| `OIDC_DISPLAY_NAME` and `OIDC_THEME` | Optional sign-in button label and issuer theme. |
+| `OIDC_DESKTOP_LOOPBACK` | Optional. Set to `on` if the QA Desktop client has a loopback redirect. |
+| `OIDC_EVENTS_CLIENT_ID` | Optional when events use the web client as their audience. Defaults to `OIDC_CLIENT_ID`. |
+| `CUSTOM_DOMAIN` and `PUBLIC_ORIGIN` | Optional overrides. Both hostnames must be under `qa.tamma.dev`, a namespace reserved for QA. |
+
+Configure these secrets in the GitHub Environment `qa`.
+
+| Secret | QA setting |
+| --- | --- |
+| `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` | Required to deploy the QA Worker and domain and to create and migrate its D1 database. |
+| `SESSION_SECRET` | Required. Generate a separate QA session secret of at least 32 characters. |
+| `SEAT_SIGNING_KEYS_JSON` | Required. Generate a separate QA keyring using the format above. |
+| `OIDC_CLIENT_SECRET` | Required for the confidential QA web client. |
+| `ADMIN_EMAILS` | Optional QA admin allowlist. The workflow syncs it with the other Worker secrets. |
+
+QA can also use dedicated OAuth and email credentials from the secrets table
+above to exercise those login methods. The QA workflow omits all Stripe and
+tamma-brain secrets and skips the Brain erase smoke check.
+
+QA seats are signed with the separate QA key in `SEAT_SIGNING_KEYS_JSON`.
+The production `tamma-brain` gateway rejects those seats. Use QA to test
+sign-in, account linking, back-channel logout and SET events with a
+supporting issuer, and device linking. Tamma AI runs are outside QA's coverage.
+
+### Deploy locally with Wrangler
+
 ```sh
 pnpm typecheck && pnpm test
 pnpm wrangler deploy
@@ -273,7 +324,7 @@ production.
 
 - Users export and delete their own data on `/account` ("Your data"). Deletion is immediate in D1. Off-site work (tamma-brain device revoke and `POST /v1/seats/erase`, Stripe customer delete) is queued in `erasure_jobs` (opaque ids only) and retried by the hourly cron. It needs `TAMMA_BRAIN_URL` + `TAMMA_BRAIN_ADMIN_TOKEN` and `STRIPE_SECRET_KEY`.
 - An erase counts as done only when tamma-brain's reply has `"logged": true`. Only the tamma-brain router adds it, after writing the erasure log that is replayed after a backup restore. So `TAMMA_BRAIN_URL` must reach the router with its route on (`https://brain.tamma.dev`). A reply straight from the gateway leaves the job pending.
-- Every deploy erases one synthetic seat and warns unless the reply is `logged: true`. Run the workflow by hand with `brain_erase_check` ticked to make a failure fail the run (it runs after the deploy, so it does not roll the deploy back) (do this once after tamma-brain's router goes live, to prove `TAMMA_BRAIN_URL`).
+- Each production deploy runs the synthetic seat erase check and warns unless the reply is `logged: true`. Once tamma-brain's router goes live, manually dispatch production with `brain_erase_check` ticked to verify `TAMMA_BRAIN_URL`. The strict check fails the workflow after deployment if the erase fails.
 - A seat erase finishes only once tamma-brain's router is live: tamma-brain#23 deployed, its `ERASURE_LOG` KV namespace created, and the `brain.tamma.dev/*` route on. Until then, jobs keep retrying and log `ERASURE.JOB.STUCK` after about 7 days, then retry daily. Search the Worker logs for `ERASURE.JOB.STUCK`.
 - Migration `0002_erasure_jobs.sql` is applied by the deploy workflow before the Worker is deployed.
 - Requests that arrive by email: after verifying the person, an admin (in `ADMIN_EMAILS`) calls `POST /api/v1/admin/privacy/export` `{email}` or `POST /api/v1/admin/privacy/delete` `{email, confirm_email}`. Both need an admin session and the CSRF token. Run them from the browser console while signed in on `/admin` (the token is the page's hidden `csrf_token` field):

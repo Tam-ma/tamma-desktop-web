@@ -25,6 +25,7 @@
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261129.1",
     "@types/node": "24.19.4",
+    "jsonc-parser": "3.3.1",
     "typescript": "5.9.3",
     "vitest": "4.1.12",
     "wrangler": "4.169.1"
