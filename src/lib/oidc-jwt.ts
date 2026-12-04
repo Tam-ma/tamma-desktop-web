@@ -19,7 +19,8 @@ import { b64urlDecode, utf8 } from "./crypto";
 export const CLOCK_LEEWAY_S = 60;
 /** The service's guidance: re-read on an unknown kid at most every 30 seconds. */
 export const JWKS_REFETCH_MIN_MS = 30_000;
-const JWKS_MAX_AGE_MS = 60 * 60 * 1000;
+/** The service publishes a new key an hour before it signs with it; re-read well within that. */
+const JWKS_MAX_AGE_MS = 10 * 60 * 1000;
 const MAX_TOKEN_CHARS = 16 * 1024;
 const MAX_ID_CHARS = 255;
 

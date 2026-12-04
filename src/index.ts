@@ -3,6 +3,7 @@ import { getCookie, setCookie } from "hono/cookie";
 import type { AppEnv, Deps } from "./context";
 import type { Env } from "./env";
 import { processErasureJobs } from "./lib/erasure";
+import { oidcConfig } from "./lib/oidc";
 import { loadSession } from "./lib/session";
 import { actionLevelApiRoutes, actionLevelPageRoutes } from "./routes/action-levels";
 import { adminApiRoutes, adminPageRoutes } from "./routes/admin";
@@ -15,20 +16,35 @@ import { pickLocale } from "./views/i18n";
 import { ErrorPage } from "./views/pages";
 import { pageProps, renderPage } from "./views/render";
 
-const CSP = [
-  "default-src 'self'",
-  "script-src 'self'",
-  "style-src 'self'",
-  "img-src 'self' data: https:",
-  "media-src 'self'",
-  "connect-src 'self'",
-  "font-src 'self'",
-  "object-src 'none'",
-  "base-uri 'none'",
-  "frame-ancestors 'none'",
-  // Billing forms 303-redirect to Stripe; browsers apply form-action to redirects.
-  "form-action 'self' https://checkout.stripe.com https://billing.stripe.com",
-].join("; ");
+/**
+ * Browsers apply `form-action` to the redirect after a form post: billing
+ * forms go on to Stripe, and "Connect" (link a sign-in method) forms go on to
+ * GitHub, Google or the configured sign-in service.
+ */
+export function contentSecurityPolicy(env: Env): string {
+  const formTargets = [
+    "'self'",
+    "https://checkout.stripe.com",
+    "https://billing.stripe.com",
+    "https://github.com",
+    "https://accounts.google.com",
+  ];
+  const oidc = oidcConfig(env);
+  if (oidc) formTargets.push(new URL(oidc.issuer).origin);
+  return [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self'",
+    "img-src 'self' data: https:",
+    "media-src 'self'",
+    "connect-src 'self'",
+    "font-src 'self'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "frame-ancestors 'none'",
+    `form-action ${formTargets.join(" ")}`,
+  ].join("; ");
+}
 
 export function createApp(overrides: Partial<Deps> = {}) {
   const deps: Deps = {
@@ -51,7 +67,7 @@ export function createApp(overrides: Partial<Deps> = {}) {
     c.set("theme", theme === "light" || theme === "dark" ? theme : "system");
     c.set("session", await loadSession(c));
     await next();
-    c.header("Content-Security-Policy", CSP);
+    c.header("Content-Security-Policy", contentSecurityPolicy(c.env));
     c.header("X-Content-Type-Options", "nosniff");
     c.header("Referrer-Policy", "strict-origin-when-cross-origin");
     c.header("X-Frame-Options", "DENY");

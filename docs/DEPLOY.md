@@ -48,6 +48,56 @@ default 900), `EMAIL_FROM`, `DOWNLOAD_BASE_URL`, `TAMMA_SAAS_URL` and
 optionally `PUBLIC_ORIGIN`. Set `PUBLIC_ORIGIN` once a custom domain is
 attached. OAuth callbacks and device `verification_uri` are built from it.
 
+### Sign-in service (OpenID Connect, no GitHub needed)
+
+Sign-in without GitHub comes from an OpenAuth sign-in service, such as the
+Al Ummah auth service. That service offers email codes, passwords and
+passkeys. This site is a **public client**: authorization code + PKCE S256,
+with no client secret. It is configured with plain vars, so the service can
+be its own deployment, a tenant of a shared one, or a shared host:
+
+| Var | What it is |
+| --- | --- |
+| `OIDC_ISSUER` | The service's issuer URL: https, no trailing slash, exactly the token's `iss` (e.g. `https://auth.example.com`). |
+| `OIDC_CLIENT_ID` | The client id registered at the service. It must equal the token's `aud`. |
+| `OIDC_DISPLAY_NAME` | Button text, e.g. `Al Ummah Now` ("Continue with …"). Optional. |
+
+The button appears only when both `OIDC_ISSUER` and `OIDC_CLIENT_ID` are set.
+
+Register the client at the service with:
+
+- redirect URI `https://<origin>/auth/oidc/callback`, exactly, with grant
+  `authorization_code`;
+- client metadata `{"pkce":"required"}`, because admin-created clients get a
+  secret this site never sends;
+- the client id **not** on the service's confidential-clients list.
+
+How it works:
+
+- The site verifies the ES256 access token against `<issuer>/.well-known/jwks.json`.
+  It checks `iss`, that `aud` equals the client id, `exp` (60 s leeway), and
+  `type: "user"` with `mode: "access"`.
+- An unknown `kid` re-reads the JWKS, at most every 30 s. If the JWKS can't
+  be fetched, sign-in fails closed.
+- Accounts key on the token's `properties.id`, never `sub`, because `sub`
+  changes when the email or roles do.
+- The site keeps its own session. It stores none of the service's tokens:
+  the access token is verified and dropped, and the refresh token is never kept.
+- A fresh sign-in (action levels) sends `prompt=login&max_age=0` and trusts the token's `auth_time`.
+
+### Login methods and linking
+
+An account has one or more login methods: GitHub, the sign-in service, Google
+or an email link (`login_methods`, migration 0005). Accounts are never matched
+or merged by email:
+
+- A new identity creates a new account.
+- If its email already belongs to an account, the sign-in is refused, and the
+  person is told to sign in as before and link it.
+- Linking ("Connect …" on `/account`) needs the signed-in person to verify the
+  new method in the same browser.
+- Removing a method needs a fresh sign-in, and the last method always stays.
+
 ### Seat signing keys
 
 ```sh

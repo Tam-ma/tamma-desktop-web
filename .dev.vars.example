@@ -10,6 +10,12 @@ SEAT_SIGNING_KEYS_JSON=
 # ≥32 random chars, e.g. `openssl rand -base64 48`
 SESSION_SECRET=
 
+# OpenID Connect sign-in service, public client with PKCE (callback: <origin>/auth/oidc/callback).
+# Plain values, no secret. Point at a local or test issuer, never production credentials.
+OIDC_ISSUER=
+OIDC_CLIENT_ID=
+OIDC_DISPLAY_NAME=
+
 # GitHub OAuth app (callback: <origin>/auth/github/callback)
 GITHUB_CLIENT_ID=
 GITHUB_CLIENT_SECRET=
