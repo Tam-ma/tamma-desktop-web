@@ -7,15 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       environment:
-        description: "Target GitHub Environment (production or staging)"
+        description: "Target GitHub Environment (production or qa)"
         required: true
         default: production
         type: choice
         options:
           - production
-          - staging
+          - qa
       brain_erase_check:
-        description: "Fail the run unless a synthetic seat erase comes back logged (proves TAMMA_BRAIN_URL reaches the tamma-brain router)"
+        description: "Production only. Fail the run unless a synthetic seat erase comes back logged (proves TAMMA_BRAIN_URL reaches the tamma-brain router)"
         required: false
         default: false
         type: boolean
@@ -23,13 +23,18 @@ on:
 permissions: {}
 
 concurrency:
-  group: deploy-desktop-web-${{ inputs.environment || 'production' }}
+  group: deploy-desktop-web-${{ github.event_name == 'workflow_dispatch' && inputs.environment || 'production' }}
   cancel-in-progress: false
 
 jobs:
   deploy:
     name: Migrate D1, Sync Secrets & Deploy Worker
-    environment: ${{ inputs.environment || 'production' }}
+    # Only manual dispatch can select QA. Reject unsupported dispatch targets, including staging.
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.environment == 'production' || inputs.environment == 'qa'))
+    environment: ${{ github.event_name == 'workflow_dispatch' && inputs.environment || 'production' }}
+    env:
+      DEPLOY_ENV: ${{ github.event_name == 'workflow_dispatch' && inputs.environment || 'production' }}
+      DEPLOY_CONFIG: .wrangler-deploy.json
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -74,54 +79,33 @@ jobs:
           pnpm typecheck
           pnpm test
 
-      - name: Resolve D1 database, migrate & deploy Worker
+      # The preparation script rejects production Worker, D1 and hostnames for QA
+      # before any mutating Cloudflare command. Every Wrangler write uses its config.
+      - name: Validate deploy target, resolve D1, and generate Wrangler config
         if: steps.creds.outputs.ready == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          DEPLOY_ENV: ${{ inputs.environment || 'production' }}
-          CUSTOM_DOMAIN: ${{ vars.CUSTOM_DOMAIN || 'desktop.tamma.dev' }}
-          PUBLIC_ORIGIN_VAR: ${{ vars.PUBLIC_ORIGIN || 'https://desktop.tamma.dev' }}
+          CUSTOM_DOMAIN: ${{ vars.CUSTOM_DOMAIN || (env.DEPLOY_ENV == 'qa' && 'desktop.qa.tamma.dev' || 'desktop.tamma.dev') }}
+          PUBLIC_ORIGIN_VAR: ${{ vars.PUBLIC_ORIGIN || (env.DEPLOY_ENV == 'qa' && 'https://desktop.qa.tamma.dev' || 'https://desktop.tamma.dev') }}
+          OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
+          OIDC_CLIENT_ID: ${{ vars.OIDC_CLIENT_ID }}
+          OIDC_DISPLAY_NAME: ${{ vars.OIDC_DISPLAY_NAME }}
+          OIDC_THEME: ${{ vars.OIDC_THEME }}
+          OIDC_DESKTOP_CLIENT_ID: ${{ vars.OIDC_DESKTOP_CLIENT_ID }}
+          OIDC_DESKTOP_LOOPBACK: ${{ vars.OIDC_DESKTOP_LOOPBACK }}
+          OIDC_EVENTS_CLIENT_ID: ${{ vars.OIDC_EVENTS_CLIENT_ID }}
+        run: node scripts/prepare-deploy.mjs
+
+      - name: Migrate D1 and deploy Worker
+        if: steps.creds.outputs.ready == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
-          node -e '
-            const { execFileSync } = require("node:child_process");
-            const fs = require("node:fs");
-
-            const dbName = "tamma-desktop-web";
-            const listRaw = execFileSync("pnpm", ["exec", "wrangler", "d1", "list", "--json"], { encoding: "utf8" });
-            let dbs = JSON.parse(listRaw);
-            let db = dbs.find((d) => d.name === dbName);
-            if (!db) {
-              console.log(`D1 database "${dbName}" not found; creating it...`);
-              execFileSync("pnpm", ["exec", "wrangler", "d1", "create", dbName], { stdio: "inherit" });
-              dbs = JSON.parse(execFileSync("pnpm", ["exec", "wrangler", "d1", "list", "--json"], { encoding: "utf8" }));
-              db = dbs.find((d) => d.name === dbName);
-            }
-            if (!db || !db.uuid) throw new Error(`Unable to resolve D1 uuid for ${dbName}`);
-            console.log(`Resolved D1 database "${dbName}" (${db.uuid})`);
-
-            let cfg = fs.readFileSync("wrangler.jsonc", "utf8");
-            cfg = cfg.replace("00000000-0000-0000-0000-000000000000", db.uuid);
-
-            const customDomain = (process.env.CUSTOM_DOMAIN || "").trim();
-            const publicOrigin = (process.env.PUBLIC_ORIGIN_VAR || "").trim();
-            if (process.env.DEPLOY_ENV === "production" && customDomain) {
-              cfg = cfg.replace(
-                "\"workers_dev\": true,",
-                `"workers_dev": true,\n  "routes": [{ "pattern": ${JSON.stringify(customDomain)}, "custom_domain": true }],`,
-              );
-            }
-            if (process.env.DEPLOY_ENV === "production" && publicOrigin) {
-              cfg = cfg.replace(
-                "\"TAMMA_SAAS_URL\": \"https://tamma.dev/#notify\"",
-                `"TAMMA_SAAS_URL": "https://tamma.dev/#notify",\n    "PUBLIC_ORIGIN": ${JSON.stringify(publicOrigin)}`,
-              );
-            }
-            fs.writeFileSync("wrangler.jsonc", cfg);
-          '
-          pnpm exec wrangler d1 migrations apply DB --remote --force
-          pnpm exec wrangler deploy
+          pnpm exec wrangler d1 migrations apply DB --remote --force --config "$DEPLOY_CONFIG"
+          pnpm exec wrangler deploy --config "$DEPLOY_CONFIG"
 
       - name: Sync configured Worker secrets
         if: steps.creds.outputs.ready == 'true'
@@ -135,17 +119,17 @@ jobs:
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
-          STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY }}
-          STRIPE_WEBHOOK_SECRET: ${{ secrets.STRIPE_WEBHOOK_SECRET }}
-          STRIPE_PRICE_PRO: ${{ secrets.STRIPE_PRICE_PRO }}
-          STRIPE_PRICE_TEAM: ${{ secrets.STRIPE_PRICE_TEAM }}
-          TAMMA_BRAIN_URL: ${{ secrets.TAMMA_BRAIN_URL }}
-          TAMMA_BRAIN_ADMIN_TOKEN: ${{ secrets.TAMMA_BRAIN_ADMIN_TOKEN }}
+          STRIPE_SECRET_KEY: ${{ env.DEPLOY_ENV == 'production' && secrets.STRIPE_SECRET_KEY || '' }}
+          STRIPE_WEBHOOK_SECRET: ${{ env.DEPLOY_ENV == 'production' && secrets.STRIPE_WEBHOOK_SECRET || '' }}
+          STRIPE_PRICE_PRO: ${{ env.DEPLOY_ENV == 'production' && secrets.STRIPE_PRICE_PRO || '' }}
+          STRIPE_PRICE_TEAM: ${{ env.DEPLOY_ENV == 'production' && secrets.STRIPE_PRICE_TEAM || '' }}
+          TAMMA_BRAIN_URL: ${{ env.DEPLOY_ENV == 'production' && secrets.TAMMA_BRAIN_URL || '' }}
+          TAMMA_BRAIN_ADMIN_TOKEN: ${{ env.DEPLOY_ENV == 'production' && secrets.TAMMA_BRAIN_ADMIN_TOKEN || '' }}
           ADMIN_EMAILS: ${{ secrets.ADMIN_EMAILS }}
           OIDC_CLIENT_SECRET: ${{ secrets.OIDC_CLIENT_SECRET }}
         run: |
           set -euo pipefail
-          node -e '
+          node --input-type=commonjs <<'NODE'
             const names = [
               "SEAT_SIGNING_KEYS_JSON",
               "SESSION_SECRET",
@@ -175,20 +159,20 @@ jobs:
             }
             console.log(`Syncing ${keys.length} Worker secret(s): ${keys.join(", ")}`);
             const { spawnSync } = require("node:child_process");
-            const res = spawnSync("pnpm", ["exec", "wrangler", "secret", "bulk"], {
+            const res = spawnSync("pnpm", ["exec", "wrangler", "secret", "bulk", "--config", process.env.DEPLOY_CONFIG], {
               input: JSON.stringify(payload),
               stdio: ["pipe", "inherit", "inherit"],
             });
             process.exit(res.status ?? 1);
-          '
+          NODE
 
       # Proves the TAMMA_BRAIN_URL the Worker now uses reaches the tamma-brain
       # router with its erasure log: one synthetic seat erase must come back
-      # with `logged: true`. Warns on every deploy; fails only when asked
+      # with `logged: true`. Warns on every production deploy; fails only when asked
       # (brain_erase_check), so desktop-web can still deploy before the router
       # is live. Account-deletion jobs stay pending until the router logs erases.
       - name: Check that seat erases are logged by tamma-brain
-        if: steps.creds.outputs.ready == 'true'
+        if: steps.creds.outputs.ready == 'true' && env.DEPLOY_ENV == 'production'
         env:
           TAMMA_BRAIN_URL: ${{ secrets.TAMMA_BRAIN_URL }}
           TAMMA_BRAIN_ADMIN_TOKEN: ${{ secrets.TAMMA_BRAIN_ADMIN_TOKEN }}
