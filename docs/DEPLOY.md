@@ -118,10 +118,17 @@ access at once; refusing refresh is the fallback.
   push of RFC 8417 Security Event Tokens, `application/secevent+jwt`).
   - `account-disabled` and `account-purged`: every web session and Desktop
     device of the linked person ends now, and their device refresh tokens are
-    cleared. tamma-brain revokes the devices and erases the seat; if the Brain
-    is down, the work waits in `erasure_jobs` and the hourly cron retries it.
-    The identity is marked disabled: signing in with it, the Desktop exchange
-    and device refresh are refused until `account-enabled`.
+    cleared. tamma-brain revokes the devices. Only `account-purged` also
+    erases the Brain seat (like account deletion); a suspension keeps the
+    person's Brain data. If the Brain is down, the work waits in
+    `erasure_jobs` and the hourly cron retries it: only the device revokes
+    that failed, and a seat erase only for a purge.
+    The identity is marked disabled: signing in with any of the person's
+    methods (GitHub and email links too), the Desktop exchange and device
+    refresh are refused, existing sessions stop working, and the disabled
+    identity can't be removed, until `account-enabled`.
+  - The identity change and the revocation are one D1 batch, so a failure
+    applies neither and the service's retry applies both.
   - `account-enabled` lifts that block. Revoked devices stay revoked; Desktop
     enrolls again with a new device id.
   - `verification` and `account-export-requested` need nothing here.
@@ -133,11 +140,18 @@ access at once; refusing refresh is the fallback.
 - `POST /auth/oidc/backchannel-logout` takes an OIDC Back-Channel Logout 1.0
   `logout_token` (form post). It must carry the back-channel-logout event and
   no `nonce`; `aud` is this site's or Desktop's client id. It ends sessions
-  and devices the same way, but doesn't block the next sign-in. `200` done,
-  `400` refused.
+  and devices the same way and revokes the devices at tamma-brain, but keeps
+  the Brain seat and doesn't block the next sign-in. `200` done, `400`
+  refused.
 - Both check the ES256 signature against the service's JWKS, `iss`, `aud`
   and `iat`, and use each `jti` once. An access token passes neither, and
   neither passes as an access token. Both are `404` until `OIDC_ISSUER` is set.
+  A token signed with a key that isn't in a JWKS read just now is refused
+  (`400`); while the JWKS was read too recently to read again it is `503`.
+- Migration 0007 also limits each account to one GitHub, one Google and one
+  identity per sign-in service, in the database. An account that already held
+  two GitHub or Google identities (accounts used to be joined by email) keeps
+  them: the extra rows are marked `legacy_extra` and left out of the limit.
 
 Register at the service (the owner does this):
 

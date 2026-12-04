@@ -3,7 +3,7 @@ import type { Context } from "hono";
 export type Fields = Record<string, unknown>;
 
 export function isFormRequest(c: Context): boolean {
-  const ct = c.req.header("content-type") ?? "";
+  const ct = (c.req.header("content-type") ?? "").toLowerCase();
   return ct.startsWith("application/x-www-form-urlencoded") || ct.startsWith("multipart/form-data");
 }
 

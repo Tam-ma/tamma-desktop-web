@@ -59,7 +59,7 @@ oidcDesktopRoutes.post("/device/oidc/exchange", async (c) => {
     const ep = await discover(cfg.issuer, f, now);
     identity = await verifierFor(cfg.issuer, cfg.desktopClientId, ep.jwks).verify(token, f, now);
   } catch (e) {
-    if (e instanceof OidcDiscoveryError || (e instanceof OidcTokenError && e.code === "jwks_unavailable")) {
+    if (e instanceof OidcDiscoveryError || (e instanceof OidcTokenError && (e.code === "jwks_unavailable" || e.code === "jwks_cooldown"))) {
       console.error(`oidc desktop exchange: ${e.code}`);
       return apiError(c, 503, "oidc_unavailable");
     }

@@ -77,7 +77,9 @@ export async function loadSession(c: Ctx): Promise<SessionUser | null> {
        FROM sessions s
        JOIN users u ON u.id = s.user_id
        JOIN accounts a ON a.id = s.account_id
-      WHERE s.id_hash = ? AND s.expires_at > ?`,
+      WHERE s.id_hash = ? AND s.expires_at > ?
+        -- A person the sign-in service disabled has no session, even one made just before.
+        AND NOT EXISTS (SELECT 1 FROM login_methods lm WHERE lm.user_id = s.user_id AND lm.disabled_at IS NOT NULL)`,
   )
     .bind(idHash, c.var.deps.now())
     .first<SessionRow>();

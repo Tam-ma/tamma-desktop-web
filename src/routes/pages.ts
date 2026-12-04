@@ -112,7 +112,7 @@ pageRoutes.get("/account", async (c) => {
     .all<DeviceRow>();
   const methodsQ = c.req.query("methods");
   const methodsNotice: MethodsNotice =
-    methodsQ === "linked" || methodsQ === "already" || methodsQ === "taken" || methodsQ === "limit" || methodsQ === "removed" || methodsQ === "last" || methodsQ === "fresh"
+    methodsQ === "linked" || methodsQ === "already" || methodsQ === "taken" || methodsQ === "limit" || methodsQ === "removed" || methodsQ === "last" || methodsQ === "disabled" || methodsQ === "fresh"
       ? methodsQ
       : null;
   const al = c.req.query("al");

@@ -379,7 +379,7 @@ export interface DeviceRow {
   created_at: number;
 }
 
-export type MethodsNotice = "linked" | "already" | "taken" | "limit" | "removed" | "last" | "fresh" | null;
+export type MethodsNotice = "linked" | "already" | "taken" | "limit" | "removed" | "last" | "disabled" | "fresh" | null;
 
 export interface SignInMethodsView {
   methods: LoginMethodRow[];
@@ -397,6 +397,7 @@ const methodNotice: Record<Exclude<MethodsNotice, null>, MessageKey> = {
   limit: "account.methods.n.limit",
   removed: "account.methods.n.removed",
   last: "account.methods.n.last",
+  disabled: "account.methods.n.disabled",
   fresh: "account.methods.n.fresh",
 };
 

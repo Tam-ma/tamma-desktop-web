@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { OAUTH_STATE_COOKIE } from "../src/routes/auth";
 import { SESSION_COOKIE } from "../src/lib/session";
+import { linkMethod, removeMethod } from "../src/lib/users";
 import { CookieJar, createHarness, json, type Harness } from "./helpers/harness";
 
 function mockGithub(h: Harness, opts: { id?: number; email?: string; verified?: boolean } = {}) {
@@ -225,5 +226,72 @@ describe("removing a login method", () => {
     expect(html).toContain("/remove");
     const me2 = (await (await h.request("/api/v1/me", { jar: me.jar })).json()) as { user: { login_methods: Array<{ kind: string }> } };
     expect(me2.user.login_methods.map((m) => m.kind).sort()).toEqual(["email", "github"]);
+  });
+});
+
+describe("an identity the sign-in service disabled (account events)", () => {
+  let h: Harness;
+  beforeEach(async () => {
+    h = await createHarness();
+  });
+
+  /** A person with email and GitHub sign-in, and a sign-in-service identity that was disabled. */
+  async function suspended() {
+    const me = await h.login("octo@example.com");
+    mockGithub(h);
+    const state = await startLink(h, me.jar, me.csrf);
+    await h.request(`/auth/github/callback?code=c&state=${state}`, { jar: me.jar });
+    h.db.raw
+      .prepare(
+        `INSERT INTO login_methods (id, user_id, kind, issuer, subject, verified_at, created_at, disabled_at)
+         VALUES ('lm_oidc', ?, 'oidc', 'https://id.issuer.test', 'user-1', 1, 1, ?)`,
+      )
+      .run(me.userId, h.clock.now);
+    return me;
+  }
+
+  it("refuses sign-in with every other method of the same person", async () => {
+    const me = await suspended();
+    const { res, jar } = await githubSignIn(h);
+    expect(res.status).toBe(403);
+    expect(jar.get(SESSION_COOKIE)).toBeUndefined();
+    await h.postJson("/auth/magic-link/start", { email: "octo@example.com" });
+    const link = new URL(h.email.sent.at(-1)!.link);
+    const mail = new CookieJar();
+    expect((await h.request(link.pathname + link.search, { jar: mail })).status).toBe(403);
+    expect(mail.get(SESSION_COOKIE)).toBeUndefined();
+    expect(h.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?", me.userId)!.n).toBe(1);
+  });
+
+  it("ends a session made before or during the suspension", async () => {
+    const me = await suspended();
+    expect((await h.request("/api/v1/me", { jar: me.jar })).status).toBe(401);
+    h.db.raw.prepare("UPDATE login_methods SET disabled_at = NULL WHERE id = 'lm_oidc'").run();
+    expect((await h.request("/api/v1/me", { jar: me.jar })).status).toBe(200);
+  });
+
+  it("can't remove the disabled identity to lift the suspension", async () => {
+    const me = await suspended();
+    expect(await removeMethod(h.env.DB, me.userId, "lm_oidc")).toBe("disabled");
+    expect(h.db.get("SELECT 1 AS x FROM login_methods WHERE id = 'lm_oidc'")).toEqual({ x: 1 });
+    // Other methods can still be removed by the account (once it is allowed back in).
+    const github = h.db.get<{ id: string }>("SELECT id FROM login_methods WHERE kind = 'github'")!.id;
+    expect(await removeMethod(h.env.DB, me.userId, github)).toBe("removed");
+  });
+});
+
+describe("one sign-in of each kind per account, enforced by the database", () => {
+  it("a second GitHub identity for the same account is refused even when the check is raced", async () => {
+    const h = await createHarness();
+    const me = await h.login();
+    const gh = (subject: string) => ({ kind: "github" as const, issuer: "github.com", subject, email: null, displayName: null, avatarUrl: null });
+    expect(await linkMethod(h.env.DB, me.userId, gh("1"), h.clock.now)).toBe("linked");
+    // Skip the app's own check, as a concurrent request would: the index still refuses.
+    expect(() =>
+      h.db.raw
+        .prepare("INSERT INTO login_methods (id, user_id, kind, issuer, subject, verified_at, created_at) VALUES ('x', ?, 'github', 'github.com', '2', 1, 1)")
+        .run(me.userId),
+    ).toThrow(/UNIQUE/);
+    expect(await linkMethod(h.env.DB, me.userId, gh("2"), h.clock.now)).toBe("kind_limit");
   });
 });

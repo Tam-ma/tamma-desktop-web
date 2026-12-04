@@ -43,6 +43,9 @@ export type OidcTokenErrorCode =
   | "alg"
   | "typ"
   | "jwks_unavailable"
+  /** An unknown kid, and the JWKS was read too recently to read again: retry later. */
+  | "jwks_cooldown"
+  /** An unknown kid in a JWKS read just now: the token is not from the service. */
   | "unknown_kid"
   | "signature"
   | "iss"
@@ -238,16 +241,21 @@ export class OidcVerifier {
 
   private async keyFor(kid: string, fetchImpl: typeof fetch, nowMs: number): Promise<CryptoKey> {
     let entry = this.entry;
+    let readNow = false;
     if (!entry || nowMs - entry.fetchedAt > JWKS_MAX_AGE_MS) {
       // A failed read is not retried at once: fail closed until the interval passes.
       if (nowMs - this.lastFailedAt < JWKS_REFETCH_MIN_MS) throw new OidcTokenError("jwks_unavailable");
       entry = await this.load(fetchImpl, nowMs);
       if (!entry) throw new OidcTokenError("jwks_unavailable");
+      readNow = true;
     }
     const key = entry.keys.get(kid);
     if (key) return key;
-    // Unknown kid: the issuer may have rotated. Re-read, rate-limited.
-    if (nowMs - this.lastFetchAt < JWKS_REFETCH_MIN_MS) throw new OidcTokenError("unknown_kid");
+    // Read just now and still unknown: not one of the service's keys.
+    if (readNow) throw new OidcTokenError("unknown_kid");
+    // Unknown kid: the issuer may have rotated. Re-read, rate-limited; within the interval
+    // the answer is "try again later", not "never".
+    if (nowMs - this.lastFetchAt < JWKS_REFETCH_MIN_MS) throw new OidcTokenError("jwks_cooldown");
     const fresh = await this.load(fetchImpl, nowMs);
     if (!fresh) throw new OidcTokenError("jwks_unavailable");
     const again = fresh.keys.get(kid);
