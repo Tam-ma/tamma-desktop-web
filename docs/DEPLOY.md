@@ -48,6 +48,135 @@ default 900), `EMAIL_FROM`, `DOWNLOAD_BASE_URL`, `TAMMA_SAAS_URL` and
 optionally `PUBLIC_ORIGIN`. Set `PUBLIC_ORIGIN` once a custom domain is
 attached. OAuth callbacks and device `verification_uri` are built from it.
 
+### Sign-in service (OpenID Connect, no GitHub needed)
+
+Sign-in without GitHub comes from an OpenAuth sign-in service, for example
+Hamza Labs Auth or the Al Ummah auth service. That service offers email
+codes, passwords and passkeys. Everything is config, so it can be its own
+deployment, a tenant of a shared one, or a shared host. No host is written
+in the code. The new sign-in stays off, and the login page shows only
+today's methods, until `OIDC_ISSUER` and `OIDC_CLIENT_ID` are set.
+
+Tamma is two clients at the service:
+
+| Client | Kind | Flows |
+| --- | --- | --- |
+| this site (`OIDC_CLIENT_ID`) | confidential when `OIDC_CLIENT_SECRET` is set, else public | authorization code + PKCE S256; the secret goes by HTTP Basic |
+| Tamma Desktop (`OIDC_DESKTOP_CLIENT_ID`) | public | device code (RFC 8628) first; loopback `127.0.0.1` only when `OIDC_DESKTOP_LOOPBACK=on` |
+
+| Setting | Kind | What it is |
+| --- | --- | --- |
+| `OIDC_ISSUER` | var | The issuer URL: https, no trailing slash, exactly the token's `iss` (e.g. `https://auth.example.com`). |
+| `OIDC_CLIENT_ID` | var | This site's client id. It must equal `aud` on its tokens. |
+| `OIDC_CLIENT_SECRET` | **secret** | This site's client secret. Never in the repo. Put it in the `production` GitHub environment as `OIDC_CLIENT_SECRET`; the deploy syncs it (or `wrangler secret put`). |
+| `OIDC_DISPLAY_NAME` | var | Button text, e.g. `Hamza Labs` ("Continue with …"). Optional. |
+| `OIDC_THEME` | var | The service's per-client theme id, sent as `theme` on authorize. Optional. |
+| `OIDC_DESKTOP_CLIENT_ID` | var | Tamma Desktop's public client id. Unset = Desktop keeps the portal device flow. |
+| `OIDC_DESKTOP_LOOPBACK` | var | `on` lets Desktop use the loopback redirect. Off by default. |
+| `OIDC_EVENTS_CLIENT_ID` | var | The client the service's account events are addressed to (`aud`). Optional; defaults to `OIDC_CLIENT_ID`. |
+
+Register at the service:
+
+- **web:** redirect URI `https://<origin>/auth/oidc/callback`, exactly;
+  grant `authorization_code`.
+- **Desktop:** grants `device_code` and `refresh_token`; no secret. The
+  loopback redirect is needed only if `OIDC_DESKTOP_LOOPBACK=on`.
+
+How it works:
+
+- Endpoints come from `<issuer>/.well-known/openid-configuration`. The
+  document must name the same issuer, and every endpoint must be https on the
+  issuer's host. Otherwise sign-in fails closed.
+- Access tokens are ES256, checked against the JWKS: `iss`, `aud` equal to
+  the right client id, `exp` with 60 s leeway, and `type: "user"` with
+  `mode: "access"`.
+- An unknown `kid` re-reads the JWKS, at most every 30 s. If the JWKS can't
+  be fetched, sign-in fails closed.
+- Accounts key on the pair (issuer, `properties.id`), never `sub`, because
+  `sub` changes when the email or roles do. The issuer is part of the key, so
+  stage, QA and production issuers can coexist. Changing `OIDC_ISSUER` makes
+  new identities rather than reusing the old ones.
+- **This site** keeps its own session. It stores none of the service's tokens.
+- **Desktop** signs in at the service itself and keeps the service's refresh
+  token in the OS keychain only. It sends the short-lived access token to
+  `POST /api/v1/device/oidc/exchange`, where each token is used once (`jti`).
+  It gets back a Tamma seat and device refresh token, exactly like the portal
+  device flow. Desktop reads `GET /api/v1/sign-in/config` to learn the issuer
+  and its client id.
+- Seats are unchanged: the service only proves who the person is, and this
+  site still issues its own session and Brain seat JWTs.
+- A fresh sign-in (action levels) sends `prompt=login&max_age=0` and trusts the token's `auth_time`.
+- Requests to the service refuse redirects, and its discovery document and
+  JWKS are capped at 64 KiB. A failed JWKS read is retried at most every 30 s.
+
+#### Suspension and sign-out at the service (migration 0007)
+
+The service pushes what happens to a person's account. Tamma ends their
+access at once; refusing refresh is the fallback.
+
+- `POST /auth/oidc/events` receives the service's account events (RFC 8935
+  push of RFC 8417 Security Event Tokens, `application/secevent+jwt`).
+  - `account-disabled` and `account-purged`: every web session and Desktop
+    device of the linked person ends now, and their device refresh tokens are
+    cleared. tamma-brain revokes the devices. Only `account-purged` also
+    erases the Brain seat (like account deletion); a suspension keeps the
+    person's Brain data. If the Brain is down, the work waits in
+    `erasure_jobs` and the hourly cron retries it: only the device revokes
+    that failed, and a seat erase only for a purge.
+    The identity is marked disabled: signing in with any of the person's
+    methods (GitHub and email links too), the Desktop exchange and device
+    refresh are refused, existing sessions stop working, and the disabled
+    identity can't be removed, until `account-enabled`.
+  - The identity change and the revocation are one D1 batch, so a failure
+    applies neither and the service's retry applies both.
+  - `account-enabled` lifts that block. Revoked devices stay revoked; Desktop
+    enrolls again with a new device id.
+  - `verification` and `account-export-requested` need nothing here.
+  - The service's `seq` orders events per person; an older one is ignored.
+  - Answers: `202` applied or ignored (also for someone with no account here,
+    so the answer never says who has one); `400 {err, description}` refused for
+    good (bad signature, issuer, audience, type, unknown event, replayed
+    `jti`); `503` try again.
+- `POST /auth/oidc/backchannel-logout` takes an OIDC Back-Channel Logout 1.0
+  `logout_token` (form post). It must carry the back-channel-logout event and
+  no `nonce`; `aud` is this site's or Desktop's client id. It ends sessions
+  and devices the same way and revokes the devices at tamma-brain, but keeps
+  the Brain seat and doesn't block the next sign-in. `200` done, `400`
+  refused.
+- Both check the ES256 signature against the service's JWKS, `iss`, `aud`
+  and `iat`, and use each `jti` once. An access token passes neither, and
+  neither passes as an access token. Both are `404` until `OIDC_ISSUER` is set.
+  A token signed with a key that isn't in a JWKS read just now is refused
+  (`400`); while the JWKS was read too recently to read again it is `503`.
+- Migration 0007 also limits each account to one GitHub, one Google and one
+  identity per sign-in service, in the database. An account that already held
+  two GitHub or Google identities (accounts used to be joined by email) keeps
+  them: the extra rows are marked `legacy_extra` and left out of the limit.
+
+Register at the service (the owner does this):
+
+- **Account events:** a confidential machine client with the scope
+  `account-events:receive` and metadata
+  `{"events": {"uri": "https://<origin>/auth/oidc/events", "types": ["account-disabled", "account-enabled", "account-purged", "verification"]}}`.
+  If it isn't the web client, set `OIDC_EVENTS_CLIENT_ID` to its id. If the
+  service keeps an approved-URI list for events, add the URI there.
+- **Back-channel logout:** when the service supports it, register
+  `https://<origin>/auth/oidc/backchannel-logout` as the web client's
+  back-channel logout URI.
+
+### Login methods and linking
+
+An account has one or more login methods: GitHub, the sign-in service, Google
+or an email link (`login_methods`, migration 0005). Accounts are never matched
+or merged by email:
+
+- A new identity creates a new account.
+- If its email already belongs to an account, the sign-in is refused, and the
+  person is told to sign in as before and link it.
+- Linking ("Connect …" on `/account`) needs the signed-in person to verify the
+  new method in the same browser.
+- Removing a method needs a fresh sign-in, and the last method always stays.
+
 ### Seat signing keys
 
 ```sh
@@ -121,7 +250,9 @@ states, magic links and device requests.
 ## 5. Recommended Cloudflare rules
 
 Add WAF rate-limiting rules (per IP) for `POST /api/v1/device/start`,
-`POST /auth/magic-link/start` and `POST /api/v1/token/refresh`. The app
+`POST /auth/magic-link/start`, `POST /api/v1/token/refresh`,
+`POST /api/v1/device/oidc/exchange`, `POST /auth/oidc/events` and
+`POST /auth/oidc/backchannel-logout`. The app
 already throttles device polling (`slow_down`) and magic links per email
 (5 per 15 min). IP-level limits are best done at the edge.
 

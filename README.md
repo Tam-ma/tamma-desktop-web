@@ -13,7 +13,8 @@ server-rendered Hono JSX with ~40 lines of optional client JS.
 
 ## Features
 
-- **Sign-in:** GitHub OAuth and Google OIDC (both with PKCE and a state cookie bound to a server-side record), or an email magic link (single use, 15 min, sent through Resend).
+- **Sign-in:** an OpenID Connect sign-in service (public client, PKCE S256, ES256 access tokens checked against its JWKS), GitHub OAuth and Google OIDC (all with PKCE and a state cookie bound to a server-side record), or an email magic link (single use, 15 min, sent through Resend).
+- **Accounts:** an account has one or more linked login methods. Identity never depends on a GitHub id, and accounts are never merged by email (docs/DEPLOY.md, "Login methods and linking").
 - **RFC 8628 device flow:** links Tamma Desktop to an account, binding each device to its key with `cnf.jkt` → [docs/WIRE-CONTRACT.md](docs/WIRE-CONTRACT.md).
 - **Seat JWT issuer:** Ed25519 tokens whose format is pinned to `tamma-brain-core/src/auth.rs`. Public keys at `/.well-known/tamma-seat-keys.json`.
 - **Refresh tokens:** rotating, bound to the device, with replay detection that revokes the device. Revocations are pushed to tamma-brain.

@@ -66,7 +66,9 @@ describe("GitHub OAuth (PKCE)", () => {
     const user = h.db.get<{ id: string; email: string; display_name: string }>("SELECT * FROM users")!;
     expect(user.email).toBe("octo@example.com");
     expect(user.display_name).toBe("Octo Cat");
-    expect(h.db.get("SELECT * FROM oauth_identities WHERE provider = 'github' AND provider_user_id = '4242'")).toBeTruthy();
+    expect(
+      h.db.get("SELECT 1 FROM login_methods WHERE kind = 'github' AND issuer = 'github.com' AND subject = '4242' AND user_id = ?", user.id),
+    ).toBeTruthy();
     expect(h.db.get<{ seat_tier: string }>("SELECT seat_tier FROM accounts WHERE owner_user_id = ?", user.id)!.seat_tier).toBe("free");
     // Raw session token never stored.
     expect(h.db.get("SELECT 1 FROM sessions WHERE id_hash = ?", jar.get(SESSION_COOKIE)!)).toBeUndefined();
@@ -125,17 +127,28 @@ describe("Google OAuth / OIDC (PKCE)", () => {
         json({ sub: "1098", email: "Ada@Example.org", email_verified: verified, name: "Ada", picture: "https://lh3.example/a.png" }),
       );
 
-  it("signs in with a verified Google account and links to an existing email user", async () => {
-    await h.login("ada@example.org"); // pre-existing magic-link user
+  it("signs in with a verified Google account as a new account", async () => {
     mockGoogle(true);
     const { jar, loc, state } = await startOAuth(h, "google");
     expect(loc.origin + loc.pathname).toBe("https://accounts.google.com/o/oauth2/v2/auth");
     expect(loc.searchParams.get("scope")).toBe("openid email profile");
     const res = await h.request(`/auth/google/callback?code=c&state=${state}`, { jar });
     expect(res.status).toBe(302);
-    expect(h.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM users")!.n).toBe(1);
     expect(h.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM accounts")!.n).toBe(1);
-    expect(h.db.get("SELECT 1 FROM oauth_identities WHERE provider = 'google' AND provider_user_id = '1098'")).toBeTruthy();
+    expect(h.db.get("SELECT 1 FROM login_methods WHERE kind = 'google' AND subject = '1098'")).toBeTruthy();
+  });
+
+  it("never joins a Google sign-in to an existing account by its verified email", async () => {
+    const existing = await h.login("ada@example.org"); // pre-existing email-link user
+    mockGoogle(true);
+    const { jar, state } = await startOAuth(h, "google");
+    const res = await h.request(`/auth/google/callback?code=c&state=${state}`, { jar });
+    expect(res.status).toBe(403);
+    expect(await res.text()).toContain("already belongs to a Tamma account");
+    expect(jar.get(SESSION_COOKIE)).toBeUndefined();
+    expect(h.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM users")!.n).toBe(1);
+    expect(h.db.get("SELECT 1 FROM login_methods WHERE kind = 'google'")).toBeUndefined();
+    expect(h.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM login_methods WHERE user_id = ?", existing.userId)!.n).toBe(1);
   });
 
   it("rejects state mismatch and unverified email", async () => {

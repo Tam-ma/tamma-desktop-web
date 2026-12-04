@@ -28,6 +28,7 @@ import {
   USER_CODE_ALPHABET,
 } from "../lib/validate";
 import { isBetaOn } from "../lib/beta";
+import { isUserDisabled } from "../lib/users";
 
 export const DEVICE_CODE_TTL_SECONDS = 600;
 export const POLL_INTERVAL_SECONDS = 5;
@@ -122,7 +123,7 @@ async function mint(c: Ctx, seat: { userId: string; accountId: string; keyThumbp
   };
 }
 
-function signingUnavailable(c: Ctx, e: unknown) {
+export function signingUnavailable(c: Ctx, e: unknown) {
   if (e instanceof SeatKeyConfigError) {
     console.error("seat signing keys misconfigured");
     return apiError(c, 503, "issuer_unavailable");
@@ -263,33 +264,84 @@ deviceRoutes.post("/device/poll", async (c) => {
   const userId = row.approved_user_id;
   const accountId = row.approved_account_id;
 
+  const enrolled = await enrollDevice(c, {
+    userId,
+    accountId,
+    deviceId: row.device_id,
+    keyThumbprint: row.key_thumbprint,
+    label: row.label,
+    // Atomic single-use consume: only one poll can win.
+    consume: async () => {
+      const consumed = await c.env.DB.prepare(
+        "UPDATE device_auth_requests SET status = 'consumed' WHERE device_code_hash = ? AND status = 'approved' AND expires_at > ? RETURNING device_code_hash",
+      )
+        .bind(hash, now)
+        .first();
+      return consumed !== null;
+    },
+    onConflict: async () => {
+      await c.env.DB.prepare("UPDATE device_auth_requests SET status = 'denied' WHERE device_code_hash = ? AND status = 'approved'")
+        .bind(hash)
+        .run();
+    },
+  });
+  if (enrolled.kind === "denied") return c.json({ status: "denied", reason: enrolled.reason });
+  if (enrolled.kind === "consumed") return c.json({ status: "expired" });
+  if (enrolled.kind === "unavailable") return enrolled.response;
+  return c.json({ status: "approved", ...enrolled.body });
+});
+
+export type EnrollResult =
+  | { kind: "approved"; body: Record<string, unknown> }
+  | { kind: "denied"; reason: "device_revoked" | "device_key_conflict" | "account_disabled" }
+  /** The single-use grant was already used. */
+  | { kind: "consumed" }
+  | { kind: "unavailable"; response: Response };
+
+/**
+ * Enroll (or re-enroll) a desktop device for an account and issue its seat
+ * and device refresh token. Shared by the portal device flow and the
+ * sign-in-service exchange.
+ */
+export async function enrollDevice(
+  c: Ctx,
+  input: {
+    userId: string;
+    accountId: string;
+    deviceId: string;
+    keyThumbprint: string;
+    label: string | null;
+    /** Uses up the grant; false if another request already did. */
+    consume: () => Promise<boolean>;
+    onConflict?: () => Promise<void>;
+  },
+): Promise<EnrollResult> {
+  const now = c.var.deps.now();
+  const { userId, accountId } = input;
   // Device-id hijack / tombstone guard (mirrors tamma-brain's registry): an
   // existing active device id may only be re-enrolled with the same key, and
   // a revoked device id is never resurrected.
   const existing = await c.env.DB.prepare("SELECT * FROM desktop_devices WHERE account_id = ? AND device_id = ?")
-    .bind(accountId, row.device_id)
+    .bind(accountId, input.deviceId)
     .first<DesktopDeviceRow>();
-  if (existing && (existing.revoked_at !== null || !ctEqual(existing.key_thumbprint, row.key_thumbprint))) {
-    await c.env.DB.prepare("UPDATE device_auth_requests SET status = 'denied' WHERE device_code_hash = ? AND status = 'approved'")
-      .bind(hash)
-      .run();
-    return c.json({ status: "denied", reason: existing.revoked_at !== null ? "device_revoked" : "device_key_conflict" });
+  if (existing && (existing.revoked_at !== null || !ctEqual(existing.key_thumbprint, input.keyThumbprint))) {
+    await input.onConflict?.();
+    return { kind: "denied", reason: existing.revoked_at !== null ? "device_revoked" : "device_key_conflict" };
+  }
+  // The sign-in service disabled this person (account events): no new seat.
+  if (await isUserDisabled(c.env.DB, userId)) {
+    await input.onConflict?.();
+    return { kind: "denied", reason: "account_disabled" };
   }
 
   // Fail before consuming if the issuer cannot sign (misconfiguration).
   try {
     await getKeyring(c.env.SEAT_SIGNING_KEYS_JSON);
   } catch (e) {
-    return signingUnavailable(c, e);
+    return { kind: "unavailable", response: signingUnavailable(c, e) };
   }
 
-  // Atomic single-use consume: only one poll can win.
-  const consumed = await c.env.DB.prepare(
-    "UPDATE device_auth_requests SET status = 'consumed' WHERE device_code_hash = ? AND status = 'approved' AND expires_at > ? RETURNING device_code_hash",
-  )
-    .bind(hash, now)
-    .first();
-  if (!consumed) return c.json({ status: "expired" });
+  if (!(await input.consume())) return { kind: "consumed" };
 
   const familyId = randomId("fam");
   const refreshToken = newRefreshToken(familyId);
@@ -300,7 +352,7 @@ deviceRoutes.post("/device/poll", async (c) => {
               refresh_expires_at = ?, last_seen_at = ?
         WHERE id = ? AND revoked_at IS NULL`,
     )
-      .bind(userId, row.label, familyId, refreshHash, now + REFRESH_TTL_MS, now, existing.id)
+      .bind(userId, input.label, familyId, refreshHash, now + REFRESH_TTL_MS, now, existing.id)
       .run();
   } else {
     await c.env.DB.prepare(
@@ -309,18 +361,16 @@ deviceRoutes.post("/device/poll", async (c) => {
           refresh_expires_at, revoked_at, last_seen_at, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
     )
-      .bind(randomId("dev"), userId, accountId, row.device_id, row.key_thumbprint, row.label, familyId, refreshHash, now + REFRESH_TTL_MS, now, now)
+      .bind(randomId("dev"), userId, accountId, input.deviceId, input.keyThumbprint, input.label, familyId, refreshHash, now + REFRESH_TTL_MS, now, now)
       .run();
   }
 
-  const minted = await mint(c, { userId, accountId, keyThumbprint: row.key_thumbprint });
-  return c.json({
-    status: "approved",
-    ...minted,
-    refresh_token: refreshToken,
-    brain_url: c.env.TAMMA_BRAIN_URL ?? "",
-  });
-});
+  const minted = await mint(c, { userId, accountId, keyThumbprint: input.keyThumbprint });
+  return {
+    kind: "approved",
+    body: { ...minted, refresh_token: refreshToken, brain_url: c.env.TAMMA_BRAIN_URL ?? "" },
+  };
+}
 
 // --- refresh (desktop) -------------------------------------------------------
 
@@ -340,6 +390,8 @@ deviceRoutes.post("/token/refresh", async (c) => {
   const deviceOk = ctEqual(device.device_id, body.device_id);
   const keyOk = ctEqual(device.key_thumbprint, body.key_thumbprint);
   if (!deviceOk || !keyOk || device.revoked_at !== null) return apiError(c, 401, "invalid_grant");
+  // Fallback for account events: a disabled person's devices get no new seat.
+  if (await isUserDisabled(c.env.DB, device.user_id)) return apiError(c, 401, "account_disabled");
 
   try {
     await getKeyring(c.env.SEAT_SIGNING_KEYS_JSON);

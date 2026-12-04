@@ -42,6 +42,10 @@
     "BETA_PROGRAM": "on",
     "DOWNLOAD_BASE_URL": "https://github.com/Tam-ma/tamma-desktop/releases/latest",
     "TAMMA_SAAS_URL": "https://tamma.dev/#notify"
+    // OIDC_ISSUER / OIDC_CLIENT_ID / OIDC_DISPLAY_NAME / OIDC_THEME /
+    // OIDC_DESKTOP_CLIENT_ID / OIDC_DESKTOP_LOOPBACK / OIDC_EVENTS_CLIENT_ID: the OpenID Connect
+    // sign-in service (docs/DEPLOY.md, "Sign-in service"). Unset = off.
+    // OIDC_CLIENT_SECRET is a secret: `wrangler secret put OIDC_CLIENT_SECRET`.
     // PUBLIC_ORIGIN: set to your canonical origin (e.g. "https://desktop.example.com")
     // once a custom domain is attached; defaults to the request origin.
     // ADMIN_EMAILS: set via `wrangler secret put ADMIN_EMAILS` (comma-separated

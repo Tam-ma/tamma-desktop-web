@@ -193,7 +193,8 @@ export async function notifyBrainRevoke(
   if (!res.ok && res.reason !== "unconfigured") {
     console.error("tamma-brain revoke notification failed");
   }
-  return res.ok;
+  // Without tamma-brain configured there is nothing to revoke there.
+  return res.ok || res.reason === "unconfigured";
 }
 
 /**

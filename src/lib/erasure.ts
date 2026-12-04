@@ -3,7 +3,7 @@
  * CCPA right to know / delete).
  *
  * Deletion is immediate in D1: deleting the `users` row cascades to the
- * account, OAuth identities, sessions, device-flow requests and devices.
+ * account, login methods, sessions, device-flow requests and devices.
  * Magic-link rows (keyed by email, no foreign key) are deleted explicitly.
  * Work on other systems is queued in `erasure_jobs` (opaque ids only) and
  * retried by the hourly cron until it succeeds:
@@ -42,7 +42,8 @@ export interface AccountExport {
   version: 1;
   exported_at: string;
   user: { id: string; email: string; email_verified_at: string | null; display_name: string | null; avatar_url: string | null; created_at: string; updated_at: string };
-  sign_in_identities: Array<{ provider: string; provider_user_id: string; email: string | null; created_at: string }>;
+  /** Ways you sign in. `subject` is the provider's id for you (GitHub user id, the sign-in service's id, Google `sub`, or the email address). */
+  login_methods: Array<{ kind: string; issuer: string; subject: string; email: string | null; created_at: string; last_used_at: string | null }>;
   account: {
     id: string;
     seat_tier: string;
@@ -92,10 +93,10 @@ export async function buildAccountExport(c: Ctx, s: ErasureSubject): Promise<Acc
     .prepare("SELECT created_at, expires_at, consumed_at FROM magic_links WHERE email = ? ORDER BY created_at")
     .bind(user?.email ?? s.email)
     .all<{ created_at: number; expires_at: number; consumed_at: number | null }>();
-  const { results: identities } = await db
-    .prepare("SELECT provider, provider_user_id, email, created_at FROM oauth_identities WHERE user_id = ? ORDER BY created_at")
+  const { results: methods } = await db
+    .prepare("SELECT kind, issuer, subject, email, created_at, last_used_at FROM login_methods WHERE user_id = ? ORDER BY created_at, id")
     .bind(s.userId)
-    .all<{ provider: string; provider_user_id: string; email: string | null; created_at: number }>();
+    .all<{ kind: string; issuer: string; subject: string; email: string | null; created_at: number; last_used_at: number | null }>();
   const { results: devices } = await db
     .prepare(
       "SELECT device_id, label, key_thumbprint, last_seen_at, created_at, revoked_at FROM desktop_devices WHERE user_id = ? ORDER BY created_at",
@@ -127,7 +128,7 @@ export async function buildAccountExport(c: Ctx, s: ErasureSubject): Promise<Acc
       created_at: iso(user?.created_at) ?? "",
       updated_at: iso(user?.updated_at) ?? "",
     },
-    sign_in_identities: identities.map((i) => ({ ...i, created_at: iso(i.created_at) ?? "" })),
+    login_methods: methods.map((m) => ({ ...m, created_at: iso(m.created_at) ?? "", last_used_at: iso(m.last_used_at) })),
     account: {
       id: s.accountId,
       seat_tier: account?.seat_tier ?? s.seatTier,
@@ -210,6 +211,8 @@ interface ErasureJobRow {
   stripe_customer_id: string | null;
   brain_done: number;
   stripe_done: number;
+  /** 1: revoke the devices, then erase the seat. 0: revoke the devices only. */
+  erase_seat: number;
   attempts: number;
 }
 
@@ -221,19 +224,31 @@ export async function runErasureJob(env: Env, fetchImpl: typeof fetch, jobId: st
   let stripeDone = job.stripe_done === 1;
   const errors: string[] = [];
 
+  let deviceIds: string[] = [];
+  try {
+    const parsed: unknown = JSON.parse(job.device_ids);
+    deviceIds = Array.isArray(parsed) ? parsed.filter((d): d is string => typeof d === "string") : [];
+  } catch {
+    deviceIds = [];
+  }
   if (!brainDone && (!job.tenant_id || !job.seat_id)) brainDone = true;
   if (!brainDone) {
-    let deviceIds: string[] = [];
-    try {
-      deviceIds = JSON.parse(job.device_ids) as string[];
-    } catch {
-      deviceIds = [];
-    }
+    // Only the revocations that failed are kept for the next try.
+    const failed: string[] = [];
     for (const deviceId of deviceIds) {
-      await notifyBrainRevoke(env, fetchImpl, { tenantId: job.tenant_id, seatId: job.seat_id, deviceId });
+      const ok = await notifyBrainRevoke(env, fetchImpl, { tenantId: job.tenant_id, seatId: job.seat_id, deviceId });
+      if (!ok) failed.push(deviceId);
     }
-    brainDone = (await brainEraseSeat(env, fetchImpl, { tenantId: job.tenant_id, seatId: job.seat_id })) === "done";
-    if (!brainDone) errors.push("brain");
+    deviceIds = failed;
+    if (job.erase_seat === 1) {
+      // Erasing the seat removes its device keys too.
+      brainDone = (await brainEraseSeat(env, fetchImpl, { tenantId: job.tenant_id, seatId: job.seat_id })) === "done";
+      if (!brainDone) errors.push("brain");
+    } else {
+      // A suspension or sign-out: the devices only, never the seat.
+      brainDone = failed.length === 0;
+      if (!brainDone) errors.push("brain_revoke");
+    }
   }
 
   if (!stripeDone) {
@@ -257,9 +272,9 @@ export async function runErasureJob(env: Env, fetchImpl: typeof fetch, jobId: st
   }
   const attempts = job.attempts + 1;
   await env.DB.prepare(
-    "UPDATE erasure_jobs SET brain_done = ?, stripe_done = ?, attempts = ?, last_error = ?, updated_at = ? WHERE id = ?",
+    "UPDATE erasure_jobs SET brain_done = ?, stripe_done = ?, device_ids = ?, attempts = ?, last_error = ?, updated_at = ? WHERE id = ?",
   )
-    .bind(brainDone ? 1 : 0, stripeDone ? 1 : 0, attempts, errors.join(","), now, job.id)
+    .bind(brainDone ? 1 : 0, stripeDone ? 1 : 0, JSON.stringify(deviceIds), attempts, errors.join(","), now, job.id)
     .run();
   if (attempts >= MAX_ERASURE_ATTEMPTS) {
     console.error(`ERASURE.JOB.STUCK job=${job.id} attempts=${attempts} errors=${errors.join(",")}: needs an operator (retried daily)`);

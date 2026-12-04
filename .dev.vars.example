@@ -10,6 +10,20 @@ SEAT_SIGNING_KEYS_JSON=
 # ≥32 random chars, e.g. `openssl rand -base64 48`
 SESSION_SECRET=
 
+# OpenID Connect sign-in service, public client with PKCE (callback: <origin>/auth/oidc/callback).
+# Point at a local or test issuer, never production credentials.
+OIDC_ISSUER=
+OIDC_CLIENT_ID=
+# Optional: makes this site a confidential client (sent by HTTP Basic).
+OIDC_CLIENT_SECRET=
+OIDC_DISPLAY_NAME=
+OIDC_THEME=
+# Tamma Desktop's public client id (device code flow); loopback stays off unless "on".
+OIDC_DESKTOP_CLIENT_ID=
+OIDC_DESKTOP_LOOPBACK=
+# The client the service's account events are addressed to (default: OIDC_CLIENT_ID).
+OIDC_EVENTS_CLIENT_ID=
+
 # GitHub OAuth app (callback: <origin>/auth/github/callback)
 GITHUB_CLIENT_ID=
 GITHUB_CLIENT_SECRET=
