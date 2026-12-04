@@ -100,6 +100,7 @@ meRoutes.post("/account/login-methods/:methodId/remove", async (c) => {
   if (!isValidId(methodId)) return done("not_found", 404);
   const r = await removeMethod(c.env.DB, s.userId, methodId);
   if (r === "removed") return done("removed", 200);
+  if (r === "disabled") return done("disabled", 409);
   return r === "last" ? done("last", 409) : form ? c.redirect("/account#sign-in-methods", 303) : apiError(c, 404, "not_found");
 });
 

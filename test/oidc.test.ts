@@ -412,15 +412,18 @@ describe("OidcVerifier (ES256 + JWKS)", () => {
     const rotated = await newSigner("k2");
     keys = [signer.jwk, rotated.jwk];
     const t2 = await signToken(rotated, accessClaims(now));
-    expect(await code(v.verify(t2, fetchJwks, now + 10_000))).toBe("unknown_kid");
+    expect(await code(v.verify(t2, fetchJwks, now + 10_000))).toBe("jwks_cooldown");
     expect(calls).toBe(1);
     expect(await code(v.verify(t2, fetchJwks, now + 31_000))).toBe("ok");
     expect(calls).toBe(2);
     const stray = await newSigner("k-unknown");
     const t3 = await signToken(stray, accessClaims(now));
-    expect(await code(v.verify(t3, fetchJwks, now + 32_000))).toBe("unknown_kid");
-    expect(await code(v.verify(t3, fetchJwks, now + 33_000))).toBe("unknown_kid");
+    expect(await code(v.verify(t3, fetchJwks, now + 32_000))).toBe("jwks_cooldown");
+    expect(await code(v.verify(t3, fetchJwks, now + 33_000))).toBe("jwks_cooldown");
     expect(calls).toBe(2);
+    // After the interval it is read again; still unknown, so it is refused for good.
+    expect(await code(v.verify(t3, fetchJwks, now + 62_000))).toBe("unknown_kid");
+    expect(calls).toBe(3);
   });
 
   it("fails closed when the JWKS can't be fetched", async () => {

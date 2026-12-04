@@ -44,3 +44,31 @@ describe("migration 0005: login methods", () => {
     expect(db.prepare("SELECT COUNT(*) AS n FROM login_methods WHERE user_id = 'usr_both'").get()).toEqual(expect.objectContaining({ n: 0 }));
   });
 });
+
+describe("migration 0007: account events and one sign-in per kind", () => {
+  it("keeps an account's extra GitHub identity from before (marked), and refuses any new second one", () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec("PRAGMA foreign_keys = ON;");
+    run(db, files.filter((f) => f < "0005"));
+    // Accounts used to be joined by email, so one user could hold two GitHub identities.
+    db.exec(`
+      INSERT INTO users (id, email, email_verified_at, created_at, updated_at) VALUES ('usr_two', 'two@example.com', 1, 1, 1);
+      INSERT INTO accounts (id, owner_user_id, created_at, updated_at) VALUES ('acct_two', 'usr_two', 1, 1);
+      INSERT INTO oauth_identities (provider, provider_user_id, user_id, email, created_at) VALUES
+        ('github', '1', 'usr_two', 'two@example.com', 5), ('github', '2', 'usr_two', 'two@example.com', 6);
+      INSERT INTO erasure_jobs (id, tenant_id, seat_id, device_ids, created_at, updated_at) VALUES ('job_old', 't', 's', '[]', 1, 1);
+    `);
+    run(db, files.filter((f) => f >= "0005" && f <= "0007_oidc_account_events.sql"));
+    const rows = db.prepare("SELECT subject, legacy_extra FROM login_methods WHERE user_id = 'usr_two' ORDER BY subject").all();
+    expect(rows.map((r) => ({ ...r }))).toEqual([
+      { subject: "1", legacy_extra: null },
+      { subject: "2", legacy_extra: 1 },
+    ]);
+    // A third GitHub identity for the same account is refused by the database.
+    expect(() =>
+      db.exec("INSERT INTO login_methods (id, user_id, kind, issuer, subject, verified_at, created_at) VALUES ('x', 'usr_two', 'github', 'github.com', '3', 1, 9)"),
+    ).toThrow(/UNIQUE/);
+    // Email sign-ins are not limited; existing erasure jobs keep erasing the seat.
+    expect(db.prepare("SELECT erase_seat FROM erasure_jobs WHERE id = 'job_old'").get()).toEqual(expect.objectContaining({ erase_seat: 1 }));
+  });
+});

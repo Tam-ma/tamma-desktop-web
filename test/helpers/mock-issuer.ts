@@ -15,6 +15,8 @@
  * - Access tokens: ES256 JWT `{ mode, type, properties, jti, aud, iss, sub, iat, exp, auth_time }`
  *   with `sub` a hash of `properties` (so it changes), 900 s lifetime.
  * - Refresh tokens: opaque `<sub>:<uuid>`.
+ * - `signSet` / `signLogoutToken`: account events (RFC 8417 SETs, as the
+ *   service's account-events delivery signs them) and back-channel logout tokens.
  */
 import { webcrypto } from "node:crypto";
 import { b64urlEncode, b64urlJson, sha256, utf8 } from "../../src/lib/crypto";
@@ -206,6 +208,61 @@ export class MockIssuer {
     back.searchParams.set("code", code);
     back.searchParams.set("state", q.get("state") ?? "");
     return new Response(null, { status: 302, headers: { location: back.toString() } });
+  }
+
+  /**
+   * A Security Event Token (RFC 8417) as the service's account-events
+   * delivery signs it (account-events/set.ts): `typ: secevent+jwt`, `aud` =
+   * the subscriber client, `sub_id` iss_sub with the service's user id.
+   */
+  async signSet(o: {
+    aud: string;
+    event: string;
+    /** The service's user id (`properties.id`); null for an opaque `sub_id` (verification). */
+    sub?: string | null;
+    seq?: number;
+    payload?: Record<string, unknown>;
+    jti?: string;
+    over?: Record<string, unknown>;
+    header?: Record<string, unknown>;
+    signer?: Signer;
+  }): Promise<string> {
+    const now = this.nowS();
+    const claims = {
+      iss: this.issuer,
+      aud: o.aud,
+      iat: now,
+      jti: o.jti ?? this.id("set"),
+      toe: now,
+      seq: o.seq ?? 1,
+      sub_id: o.sub === null ? { format: "opaque", id: o.aud } : { format: "iss_sub", iss: this.issuer, sub: o.sub ?? this.nextUser.id },
+      events: { [o.event]: o.payload ?? {} },
+      ...o.over,
+    };
+    return signJwt(o.signer ?? this.signer, claims, { typ: "secevent+jwt", ...o.header });
+  }
+
+  /** An OIDC Back-Channel Logout 1.0 logout token. */
+  async signLogoutToken(o: {
+    aud: string | string[];
+    sub?: string;
+    jti?: string;
+    over?: Record<string, unknown>;
+    header?: Record<string, unknown>;
+    signer?: Signer;
+  }): Promise<string> {
+    const now = this.nowS();
+    const claims = {
+      iss: this.issuer,
+      aud: o.aud,
+      iat: now,
+      exp: now + 120,
+      jti: o.jti ?? this.id("logout"),
+      sub: o.sub ?? this.nextUser.id,
+      events: { "http://schemas.openid.net/event/backchannel-logout": {} },
+      ...o.over,
+    };
+    return signJwt(o.signer ?? this.signer, claims, { typ: "logout+jwt", ...o.header });
   }
 
   approve(userCode: string, user: MockUser = this.nextUser): void {

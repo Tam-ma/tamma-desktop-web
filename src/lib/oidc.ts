@@ -24,7 +24,7 @@ import type { Ctx } from "../context";
 import type { Env } from "../env";
 import { FRESH_SIGN_IN_WINDOW_MS } from "./action-levels";
 import { normalizeEmail } from "./validate";
-import { OidcVerifier } from "./oidc-jwt";
+import { OidcVerifier, readJsonCapped } from "./oidc-jwt";
 
 export interface OidcConfig {
   issuer: string;
@@ -38,6 +38,8 @@ export interface OidcConfig {
   desktopClientId: string | null;
   /** Desktop may use the loopback redirect (127.0.0.1) as well as the device code flow. */
   desktopLoopback: boolean;
+  /** The audience of the service's account events (`/auth/oidc/events`). */
+  eventsClientId: string;
 }
 
 const DEFAULT_DISPLAY_NAME = "your Tamma ID";
@@ -84,6 +86,7 @@ export function oidcConfig(env: Env): OidcConfig | null {
     theme: theme && theme.length <= 128 ? theme : null,
     desktopClientId: clientIdOf(env.OIDC_DESKTOP_CLIENT_ID),
     desktopLoopback: env.OIDC_DESKTOP_LOOPBACK === "on",
+    eventsClientId: clientIdOf(env.OIDC_EVENTS_CLIENT_ID) ?? clientId,
   };
 }
 
@@ -135,10 +138,12 @@ export async function discover(issuer: string, fetchImpl: typeof fetch, nowMs: n
   try {
     const res = await fetchImpl(`${issuer}/.well-known/openid-configuration`, {
       headers: { Accept: "application/json" },
+      // A redirect is an answer we don't accept, not an address to follow.
+      redirect: "error",
       signal: AbortSignal.timeout(5000),
     });
     if (!res.ok) throw new Error("status");
-    const body: unknown = await res.json();
+    const body: unknown = await readJsonCapped(res);
     if (body === null || typeof body !== "object" || Array.isArray(body)) throw new Error("shape");
     doc = body as Record<string, unknown>;
   } catch {
@@ -251,10 +256,11 @@ export async function oidcProfile(c: Ctx, code: string, verifier: string, redire
       client_id: cfg.clientId,
       code_verifier: verifier,
     }),
+    redirect: "error",
     signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) throw new OidcExchangeError("token_http");
-  const body = (await res.json().catch(() => null)) as { access_token?: unknown } | null;
+  const body = (await readJsonCapped(res).catch(() => null)) as { access_token?: unknown } | null;
   if (!body || typeof body.access_token !== "string") throw new OidcExchangeError("token_body");
   // The refresh token in `body` is deliberately not read or kept.
   const now = c.var.deps.now();

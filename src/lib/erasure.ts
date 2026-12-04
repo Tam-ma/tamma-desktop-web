@@ -211,6 +211,8 @@ interface ErasureJobRow {
   stripe_customer_id: string | null;
   brain_done: number;
   stripe_done: number;
+  /** 1: revoke the devices, then erase the seat. 0: revoke the devices only. */
+  erase_seat: number;
   attempts: number;
 }
 
@@ -222,19 +224,31 @@ export async function runErasureJob(env: Env, fetchImpl: typeof fetch, jobId: st
   let stripeDone = job.stripe_done === 1;
   const errors: string[] = [];
 
+  let deviceIds: string[] = [];
+  try {
+    const parsed: unknown = JSON.parse(job.device_ids);
+    deviceIds = Array.isArray(parsed) ? parsed.filter((d): d is string => typeof d === "string") : [];
+  } catch {
+    deviceIds = [];
+  }
   if (!brainDone && (!job.tenant_id || !job.seat_id)) brainDone = true;
   if (!brainDone) {
-    let deviceIds: string[] = [];
-    try {
-      deviceIds = JSON.parse(job.device_ids) as string[];
-    } catch {
-      deviceIds = [];
-    }
+    // Only the revocations that failed are kept for the next try.
+    const failed: string[] = [];
     for (const deviceId of deviceIds) {
-      await notifyBrainRevoke(env, fetchImpl, { tenantId: job.tenant_id, seatId: job.seat_id, deviceId });
+      const ok = await notifyBrainRevoke(env, fetchImpl, { tenantId: job.tenant_id, seatId: job.seat_id, deviceId });
+      if (!ok) failed.push(deviceId);
     }
-    brainDone = (await brainEraseSeat(env, fetchImpl, { tenantId: job.tenant_id, seatId: job.seat_id })) === "done";
-    if (!brainDone) errors.push("brain");
+    deviceIds = failed;
+    if (job.erase_seat === 1) {
+      // Erasing the seat removes its device keys too.
+      brainDone = (await brainEraseSeat(env, fetchImpl, { tenantId: job.tenant_id, seatId: job.seat_id })) === "done";
+      if (!brainDone) errors.push("brain");
+    } else {
+      // A suspension or sign-out: the devices only, never the seat.
+      brainDone = failed.length === 0;
+      if (!brainDone) errors.push("brain_revoke");
+    }
   }
 
   if (!stripeDone) {
@@ -258,9 +272,9 @@ export async function runErasureJob(env: Env, fetchImpl: typeof fetch, jobId: st
   }
   const attempts = job.attempts + 1;
   await env.DB.prepare(
-    "UPDATE erasure_jobs SET brain_done = ?, stripe_done = ?, attempts = ?, last_error = ?, updated_at = ? WHERE id = ?",
+    "UPDATE erasure_jobs SET brain_done = ?, stripe_done = ?, device_ids = ?, attempts = ?, last_error = ?, updated_at = ? WHERE id = ?",
   )
-    .bind(brainDone ? 1 : 0, stripeDone ? 1 : 0, attempts, errors.join(","), now, job.id)
+    .bind(brainDone ? 1 : 0, stripeDone ? 1 : 0, JSON.stringify(deviceIds), attempts, errors.join(","), now, job.id)
     .run();
   if (attempts >= MAX_ERASURE_ATTEMPTS) {
     console.error(`ERASURE.JOB.STUCK job=${job.id} attempts=${attempts} errors=${errors.join(",")}: needs an operator (retried daily)`);

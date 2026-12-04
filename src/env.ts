@@ -67,6 +67,8 @@ export interface Env {
   OIDC_DESKTOP_CLIENT_ID?: string;
   /** "on" = Desktop may also use the loopback redirect (127.0.0.1). Off by default. */
   OIDC_DESKTOP_LOOPBACK?: string;
+  /** The client the service's account events (RFC 8935) are addressed to; defaults to OIDC_CLIENT_ID. */
+  OIDC_EVENTS_CLIENT_ID?: string;
 
   // ---- secrets (wrangler secret put) ----
   SEAT_SIGNING_KEYS_JSON?: string;

@@ -38,7 +38,7 @@ export interface VerifiedMethod {
 export type SignInResult =
   | { ok: true; userId: string; accountId: string; created: boolean }
   /** `email_in_use`: the email belongs to another account (never merged). `no_email`: a new account needs a verified email. */
-  | { ok: false; reason: "email_in_use" | "no_email" };
+  | { ok: false; reason: "email_in_use" | "no_email" | "disabled" };
 
 export type LinkResult = "linked" | "already_linked" | "taken" | "kind_limit";
 
@@ -54,12 +54,21 @@ export interface LoginMethodRow {
 /** Kinds a person may link at most once (one GitHub account, one identity per OIDC issuer). */
 const ONE_PER_ACCOUNT: ReadonlySet<MethodKind> = new Set(["github", "oidc", "google"]);
 
-async function findMethodOwner(db: Db, m: VerifiedMethod): Promise<string | null> {
-  const row = await db
-    .prepare("SELECT user_id FROM login_methods WHERE kind = ? AND issuer = ? AND subject = ?")
+async function findMethod(db: Db, m: VerifiedMethod): Promise<{ user_id: string; disabled_at: number | null } | null> {
+  return db
+    .prepare("SELECT user_id, disabled_at FROM login_methods WHERE kind = ? AND issuer = ? AND subject = ?")
     .bind(m.kind, m.issuer, m.subject)
-    .first<{ user_id: string }>();
-  return row?.user_id ?? null;
+    .first<{ user_id: string; disabled_at: number | null }>();
+}
+
+async function findMethodOwner(db: Db, m: VerifiedMethod): Promise<string | null> {
+  return (await findMethod(db, m))?.user_id ?? null;
+}
+
+/** Whether the sign-in service disabled one of this person's identities (account events). */
+export async function isUserDisabled(db: Db, userId: string): Promise<boolean> {
+  const row = await db.prepare("SELECT 1 AS x FROM login_methods WHERE user_id = ? AND disabled_at IS NOT NULL LIMIT 1").bind(userId).first();
+  return row !== null;
 }
 
 async function accountOf(db: Db, userId: string): Promise<string | null> {
@@ -81,8 +90,12 @@ function isUniqueViolation(e: unknown): boolean {
 /** Sign in with a verified method: its linked account, or a brand-new one. Never matches by email. */
 export async function signInWithMethod(db: Db, m: VerifiedMethod, now: number): Promise<SignInResult> {
   for (let attempt = 0; attempt < 2; attempt++) {
-    const owner = await findMethodOwner(db, m);
+    const found = await findMethod(db, m);
+    const owner = found?.user_id ?? null;
     if (owner) {
+      // The service disabled one of this person's identities: no sign-in with any method
+      // (GitHub, email, …) until it says otherwise.
+      if (await isUserDisabled(db, owner)) return { ok: false, reason: "disabled" };
       const accountId = await accountOf(db, owner);
       if (!accountId) throw new Error("account missing for linked method");
       await touchMethod(db, m, now);
@@ -149,8 +162,19 @@ export async function linkMethod(db: Db, userId: string, m: VerifiedMethod, now:
   try {
     await insertMethod(db, userId, m, now).run();
   } catch (e) {
-    if (isUniqueViolation(e)) return "taken";
-    throw e;
+    if (!isUniqueViolation(e)) throw e;
+    // Lost a race: to another account (taken), or to a second link of the same kind on
+    // this account (the one-per-kind index).
+    const mine = (await findMethodOwner(db, m)) === userId;
+    if (mine) return "already_linked";
+    if (ONE_PER_ACCOUNT.has(m.kind)) {
+      const same = await db
+        .prepare("SELECT 1 AS x FROM login_methods WHERE user_id = ? AND kind = ? AND issuer = ?")
+        .bind(userId, m.kind, m.issuer)
+        .first();
+      if (same && !(await findMethodOwner(db, m))) return "kind_limit";
+    }
+    return "taken";
   }
   return "linked";
 }
@@ -164,17 +188,26 @@ export async function listMethods(db: Db, userId: string): Promise<LoginMethodRo
 }
 
 /** Remove one of the person's methods. The last one stays, so the account can always be reached. */
-export async function removeMethod(db: Db, userId: string, methodId: string): Promise<"removed" | "last" | "not_found"> {
-  // One statement, so two removals at once can't both pass the "not the last" check.
+export async function removeMethod(
+  db: Db,
+  userId: string,
+  methodId: string,
+): Promise<"removed" | "last" | "disabled" | "not_found"> {
+  // One statement, so two removals at once can't both pass the "not the last" check. A
+  // method the sign-in service disabled stays: removing it would lift the suspension.
   const res = await db
     .prepare(
       `DELETE FROM login_methods
-        WHERE id = ? AND user_id = ?
+        WHERE id = ? AND user_id = ? AND disabled_at IS NULL
           AND (SELECT COUNT(*) FROM login_methods WHERE user_id = ?) > 1`,
     )
     .bind(methodId, userId, userId)
     .run();
   if ((res.meta.changes ?? 0) === 1) return "removed";
-  const exists = await db.prepare("SELECT 1 AS x FROM login_methods WHERE id = ? AND user_id = ?").bind(methodId, userId).first();
-  return exists ? "last" : "not_found";
+  const row = await db
+    .prepare("SELECT disabled_at FROM login_methods WHERE id = ? AND user_id = ?")
+    .bind(methodId, userId)
+    .first<{ disabled_at: number | null }>();
+  if (!row) return "not_found";
+  return row.disabled_at !== null ? "disabled" : "last";
 }

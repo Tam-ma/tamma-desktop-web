@@ -379,13 +379,13 @@ export interface DeviceRow {
   created_at: number;
 }
 
-export type MethodsNotice = "linked" | "already" | "taken" | "limit" | "removed" | "last" | "fresh" | null;
+export type MethodsNotice = "linked" | "already" | "taken" | "limit" | "removed" | "last" | "disabled" | "fresh" | null;
 
 export interface SignInMethodsView {
   methods: LoginMethodRow[];
   notice: MethodsNotice;
   /** Providers that can be linked here; `oidc` is the configured service's display name. */
-  connect: { github: boolean; google: boolean; oidc: string | null };
+  connect: { github: boolean; google: boolean; oidc: string | null; oidcIssuer: string | null };
   /** Removing needs a fresh sign-in. */
   canRemove: boolean;
 }
@@ -397,6 +397,7 @@ const methodNotice: Record<Exclude<MethodsNotice, null>, MessageKey> = {
   limit: "account.methods.n.limit",
   removed: "account.methods.n.removed",
   last: "account.methods.n.last",
+  disabled: "account.methods.n.disabled",
   fresh: "account.methods.n.fresh",
 };
 
@@ -442,7 +443,7 @@ function SignInMethodsSection(props: { locale: Locale; csrf: string; view: SignI
         </p>
       ) : null}
       <div class="row">
-        {connect.oidc && !has("oidc") ? (
+        {connect.oidc && !methods.some((m) => m.kind === "oidc" && m.issuer === connect.oidcIssuer) ? (
           <form method="post" action="/auth/oidc/link">
             <input type="hidden" name="csrf_token" value={props.csrf} />
             <button class="btn" type="submit">

@@ -138,6 +138,7 @@ const en = {
   "account.methods.n.removed": "Sign-in method removed.",
   "account.methods.n.last": "That's your only sign-in method, so it can't be removed.",
   "account.methods.n.fresh": "Sign in again, then remove the sign-in method.",
+  "account.methods.n.disabled": "The sign-in service has disabled that sign-in, so it can't be removed.",
   "account.data": "Your data",
   "account.data.lead": "Download a copy of everything this site holds about you, as a JSON file.",
   "account.export": "Download my data",
@@ -158,6 +159,7 @@ const en = {
   "error.forbidden": "You do not have permission to access this page.",
   "error.unconfigured": "This sign-in method is not configured.",
   "error.emailInUse": "This email address already belongs to a Tamma account that signs in another way. Sign in the way you did before, then add this sign-in method on your account page.",
+  "error.disabled": "This sign-in is turned off at the sign-in service. Contact support if you think this is a mistake.",
   "error.linkSession": "To add a sign-in method, stay signed in to the same account in this browser, then try again.",
 
   "admin.title": "Brainalytics Admin",
@@ -382,6 +384,7 @@ const ar: Record<MessageKey, string> = {
   "account.methods.n.removed": "أُزيلت طريقة تسجيل الدخول.",
   "account.methods.n.last": "هذه طريقة تسجيل الدخول الوحيدة لديك، لذا لا يمكن إزالتها.",
   "account.methods.n.fresh": "سجّل الدخول مجدداً، ثم أزل طريقة تسجيل الدخول.",
+  "account.methods.n.disabled": "عطّلت خدمة تسجيل الدخول طريقة الدخول هذه، لذا لا يمكن إزالتها.",
   "account.data": "بياناتك",
   "account.data.lead": "نزّل نسخة من كل ما يحتفظ به هذا الموقع عنك، في ملف JSON.",
   "account.export": "تنزيل بياناتي",
@@ -402,6 +405,7 @@ const ar: Record<MessageKey, string> = {
   "error.forbidden": "ليست لديك صلاحية للوصول إلى هذه الصفحة.",
   "error.unconfigured": "طريقة تسجيل الدخول هذه غير مهيأة.",
   "error.emailInUse": "هذا البريد الإلكتروني يخص حساب Tamma يسجّل الدخول بطريقة أخرى. سجّل الدخول كما فعلت من قبل، ثم أضف طريقة تسجيل الدخول هذه من صفحة حسابك.",
+  "error.disabled": "تسجيل الدخول هذا موقوف لدى خدمة تسجيل الدخول. تواصل مع الدعم إن كنت تظن أن هذا خطأ.",
   "error.linkSession": "لإضافة طريقة تسجيل دخول، ابقَ مسجلاً في الحساب نفسه في هذا المتصفح ثم حاول مجدداً.",
 
   "admin.title": "لوحة إدارة Brainalytics",
