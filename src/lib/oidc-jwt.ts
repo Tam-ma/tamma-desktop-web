@@ -199,7 +199,7 @@ export class OidcVerifier {
     try {
       const res = await fetchImpl(this.jwksUri, {
         headers: { Accept: "application/json" },
-        redirect: "error",
+        redirect: "manual",
         signal: AbortSignal.timeout(5000),
       });
       if (!res.ok) throw new Error("status");

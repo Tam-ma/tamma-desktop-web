@@ -253,6 +253,19 @@ describe("account events from the sign-in service (RFC 8935)", () => {
     expect((await deliver(await issuer.signSet({ aud: CLIENT_ID, event: EVENT_URIS.disabled }))).status).toBe(503);
   });
 
+  it("refuses a JWKS redirect even when its body contains the signing key", async () => {
+    const url = `${ISSUER}/.well-known/jwks.json`;
+    h.mock.on(url, () => Response.json({ keys: issuer.jwks }, { status: 302, headers: { Location: "https://other.test/jwks" } }));
+
+    const res = await deliver(await issuer.signSet({ aud: CLIENT_ID, event: EVENT_URIS.disabled }));
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: "temporarily_unavailable" });
+    expect(h.mock.calls).toMatchObject([
+      { url: `${ISSUER}/.well-known/openid-configuration`, init: { redirect: "manual" } },
+      { url, init: { redirect: "manual" } },
+    ]);
+  });
+
   it("device refresh is refused while the identity is disabled (the fallback)", async () => {
     const { refresh } = await signedInEverywhere();
     h.db.raw.prepare("UPDATE login_methods SET disabled_at = ? WHERE kind = 'oidc'").run(h.clock.now);
@@ -423,7 +436,7 @@ describe("access-token checks (review fixes)", () => {
     expect(issuer.jwksCalls).toBe(2);
   });
 
-  it("refuses an oversized JWKS or discovery document, and never follows redirects", async () => {
+  it("refuses an oversized JWKS or discovery document", async () => {
     const big = JSON.stringify({ keys: [], pad: "x".repeat(70 * 1024) });
     h.mock.on(`${ISSUER}/.well-known/jwks.json`, () => new Response(big, { headers: { "content-type": "application/json" } }));
     const v = new OidcVerifier(ISSUER, CLIENT_ID);
@@ -432,9 +445,6 @@ describe("access-token checks (review fixes)", () => {
     resetOidcVerifiers();
     issuer.discoveryOverrides = { pad: "x".repeat(70 * 1024) };
     expect(await code(discover(ISSUER, h.mock.fetch, h.clock.now))).toBe("discovery_unavailable");
-    const redirects = h.mock.calls.filter((c) => new URL(c.url).origin === ISSUER).map((c) => c.init?.redirect);
-    expect(redirects.length).toBeGreaterThan(0);
-    expect(new Set(redirects)).toEqual(new Set(["error"]));
   });
 });
 
