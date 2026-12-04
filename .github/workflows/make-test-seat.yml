@@ -1,0 +1,77 @@
+name: Make test seat
+
+on:
+  workflow_dispatch:
+    inputs:
+      label:
+        description: "Test seat label (1-64 chars, no control characters)"
+        required: true
+        type: string
+      plan:
+        description: "Test seat plan"
+        required: true
+        default: paid
+        type: choice
+        options:
+          - free
+          - paid
+      code_sha256:
+        description: "Lowercase 64-char hex SHA-256 of the locally generated tse_ enrollment code (never pass the code itself)"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: test-seats-production
+  cancel-in-progress: false
+
+jobs:
+  make:
+    name: Create test seat in production D1
+    environment: production
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Enforce main branch and required secrets
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          REF_NAME: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_NAME" != "refs/heads/main" ]; then
+            echo "::error::Make test seat may only run on main."
+            exit 1
+          fi
+          if [ -z "$CF_TOKEN" ] || [ -z "$CF_ACCOUNT" ]; then
+            echo "::error::CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets are required."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Create test seat and enrollment code hash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TEST_SEAT_ACTION: make
+          TEST_SEAT_LABEL: ${{ inputs.label }}
+          TEST_SEAT_PLAN: ${{ inputs.plan }}
+          TEST_SEAT_CODE_SHA256: ${{ inputs.code_sha256 }}
+          TEST_SEAT_ACTOR: ${{ github.actor }}
+        run: node scripts/test-seat-ops.mjs

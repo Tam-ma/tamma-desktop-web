@@ -5,7 +5,7 @@
  *   GET  /                                list (JSON)
  *   POST /                { label, plan } make one ('free' | 'paid')
  *   POST /:accountId/plan { plan }        change its plan
- *   POST /:accountId/enrollment-code      one-time code, shown once (also needs a fresh sign-in)
+ *   POST /:accountId/enrollment-code      one-time code, shown once
  *   POST /:accountId/revoke               revoke for good, at once
  *
  * Device, under /api/v1/test-seats:
@@ -17,10 +17,9 @@ import type { AppEnv, Ctx } from "../context";
 import { isAdminSession } from "../lib/admin";
 import { ctEqual, randomId, sha256B64url } from "../lib/crypto";
 import { checkKeyProof, recordKeyProof } from "../lib/device-auth";
-import { FRESH_SIGN_IN_WINDOW_MS } from "../lib/action-levels";
 import { apiError, isFormRequest, readFields, str } from "../lib/http";
 import { getKeyring } from "../lib/seat";
-import { csrfOk, isFreshSignIn } from "../lib/session";
+import { csrfOk } from "../lib/session";
 import {
   createTestSeat,
   isEnrollmentCode,
@@ -122,11 +121,6 @@ testSeatAdminRoutes.post("/:accountId/enrollment-code", async (c) => {
   const { form, userId } = gate;
   const accountId = c.req.param("accountId");
   if (!isValidId(accountId)) return refused(c, form, 400, "invalid_test_seat");
-  // A code is a sign-in: the owner must have proved they are present recently.
-  const session = c.var.session!;
-  if (!isFreshSignIn(session, c.var.deps.now(), FRESH_SIGN_IN_WINDOW_MS)) {
-    return form ? c.redirect("/admin?err=fresh_sign_in_required", 303) : apiError(c, 403, "fresh_sign_in_required");
-  }
   const issued = await issueEnrollmentCode(c.env.DB, accountId, userId, c.var.deps.now());
   if (!issued) return refused(c, form, 404, "not_found");
   c.header("Cache-Control", "no-store");

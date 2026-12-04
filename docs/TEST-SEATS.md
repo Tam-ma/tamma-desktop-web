@@ -9,10 +9,10 @@ enrollment code. After that it refreshes like any Desktop device.
 
 | Action | Who | How |
 | --- | --- | --- |
-| Make a test seat (`free` or `paid`) | Platform admin (`ADMIN_EMAILS`) | `/admin` → **Test seats** → **Make a test seat**, or `POST /api/v1/admin/test-seats { label, plan }` |
-| Change its plan | Platform admin | **Set plan**, or `POST /api/v1/admin/test-seats/:accountId/plan { plan }` |
-| Get an enrollment code | Platform admin **with a fresh sign-in** (email link or Google re-login in the last 10 minutes) | **Enrollment code**, or `POST /api/v1/admin/test-seats/:accountId/enrollment-code` |
-| Revoke it | Platform admin | **Revoke for good**, or `POST /api/v1/admin/test-seats/:accountId/revoke` |
+| Make a test seat (`free` or `paid`) | Platform admin (`ADMIN_EMAILS`) or GitHub Actions (`production`) | `/admin` → **Test seats** → **Make a test seat**, `POST /api/v1/admin/test-seats { label, plan }`, or the **Make test seat** workflow |
+| Change its plan | Platform admin or GitHub Actions (`production`) | **Set plan**, `POST /api/v1/admin/test-seats/:accountId/plan { plan }`, or **Manage test seat** (`action=set-plan`) |
+| Get an enrollment code | Platform admin | **Enrollment code**, or `POST /api/v1/admin/test-seats/:accountId/enrollment-code` |
+| Revoke it | Platform admin or GitHub Actions (`production`) | **Revoke for good**, `POST /api/v1/admin/test-seats/:accountId/revoke`, or **Manage test seat** (`action=revoke`) |
 | List them | Platform admin | `/admin#test-seats`, or `GET /api/v1/admin/test-seats` |
 
 Every admin POST needs the session cookie and the CSRF token, like the rest of
@@ -32,6 +32,59 @@ Every admin POST needs the session cookie and the CSRF token, like the rest of
   an event.
 - Hand it to the bench machine through a file or stdin. Never on a command
   line, never in an environment variable.
+
+## GitHub Actions workflows (automated benchmarks)
+
+For headless or CI benchmark runs, the **Make test seat** workflow
+(`.github/workflows/make-test-seat.yml`) creates a test seat and registers a
+15-minute enrollment code hash directly in production D1 on `main`
+(`production` environment). The plaintext `tse_` code never leaves the bench
+machine — only its lowercase 64-character hex SHA-256 digest is sent to GitHub.
+
+```sh
+# 1. Generate a tse_<43 base64url chars> code into a 0600 file and print only its SHA-256 hex (no newline):
+umask 077
+CODE_SHA256=$(node -e '
+  const { randomBytes, createHash } = require("node:crypto");
+  const { writeFileSync } = require("node:fs");
+  const code = "tse_" + randomBytes(32).toString("base64url");
+  writeFileSync("enrollment-code.txt", code, { mode: 0o600 });
+  process.stdout.write(createHash("sha256").update(code, "utf8").digest("hex"));
+')
+
+# 2. Dispatch "Make test seat" against main / production:
+gh workflow run "Make test seat" \
+  --repo Tam-ma/tamma-desktop-web \
+  --ref main \
+  -f label="bench-mac-1" \
+  -f plan=paid \
+  -f code_sha256="$CODE_SHA256"
+```
+
+Wait for the run to succeed (the job log and step summary print `account_id`,
+`seat_id`, `plan`, and `expires_at_ms`), then enroll the bench device using
+`POST /api/v1/test-seats/enroll` with the code from `enrollment-code.txt` and
+delete the local file.
+
+To change an existing test seat's plan or revoke it from GitHub Actions, use the
+**Manage test seat** workflow (`.github/workflows/manage-test-seat.yml`):
+
+```sh
+# Change plan (free | paid):
+gh workflow run "Manage test seat" \
+  --repo Tam-ma/tamma-desktop-web \
+  --ref main \
+  -f action=set-plan \
+  -f account_id="acct_..." \
+  -f plan=free
+
+# Revoke for good (revokes D1 devices/codes/sessions and erases the seat in tamma-brain):
+gh workflow run "Manage test seat" \
+  --repo Tam-ma/tamma-desktop-web \
+  --ref main \
+  -f action=revoke \
+  -f account_id="acct_..."
+```
 
 ## Enrolment: `POST /api/v1/test-seats/enroll`
 
