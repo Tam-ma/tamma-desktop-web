@@ -41,6 +41,16 @@ export interface Env {
   DOWNLOAD_BASE_URL?: string;
   /** Link to the separate Tamma SaaS product. */
   TAMMA_SAAS_URL?: string;
+  /**
+   * OpenID Connect sign-in service (an OpenAuth issuer, e.g. the Al Ummah
+   * auth service), used as a public client with PKCE: no client secret.
+   * Sign-in with it is offered only when issuer and client id are both set.
+   * The issuer is an https origin (plus optional path), no trailing slash.
+   */
+  OIDC_ISSUER?: string;
+  OIDC_CLIENT_ID?: string;
+  /** Name shown on the button, e.g. "Al Ummah Now". Defaults to "your Tamma ID". */
+  OIDC_DISPLAY_NAME?: string;
 
   // ---- secrets (wrangler secret put) ----
   SEAT_SIGNING_KEYS_JSON?: string;

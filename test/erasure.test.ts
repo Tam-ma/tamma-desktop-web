@@ -5,7 +5,7 @@ import type { Env } from "../src/env";
 import { signStripePayload } from "../src/lib/stripe";
 import { createHarness, json, T0, type Harness } from "./helpers/harness";
 
-const tables = ["users", "accounts", "oauth_identities", "sessions", "desktop_devices", "device_auth_requests"] as const;
+const tables = ["users", "accounts", "login_methods", "sessions", "desktop_devices", "device_auth_requests"] as const;
 
 describe("account export and deletion", () => {
   let h: Harness;

@@ -1,10 +1,14 @@
 import { Hono } from "hono";
 import type { AppEnv } from "../context";
 import { loadDoc } from "../lib/action-levels";
+import { FRESH_SIGN_IN_WINDOW_MS } from "../lib/action-levels";
 import { senderFromEnv } from "../lib/email";
+import { oidcConfig } from "../lib/oidc";
+import { isFreshSignIn } from "../lib/session";
+import { listMethods } from "../lib/users";
 import type { ActionLevelsNotice } from "../views/action-levels";
 import { normalizeUserCode, safeRedirect } from "../lib/validate";
-import { AccountPage, DevicePage, HomePage, LoginPage, PricingPage, type DeviceRow } from "../views/pages";
+import { AccountPage, DevicePage, HomePage, LoginPage, PricingPage, type DeviceRow, type MethodsNotice } from "../views/pages";
 import { pageProps, renderPage } from "../views/render";
 
 export const DEFAULT_DOWNLOAD_BASE = "https://github.com/Tam-ma/tamma-desktop/releases/latest";
@@ -37,11 +41,15 @@ pageRoutes.get("/download", (c) => {
 
 pageRoutes.get("/pricing", (c) => renderPage(c, PricingPage(pageProps(c))));
 
-pageRoutes.get("/login", (c) => {
+pageRoutes.get("/login", async (c) => {
   const next = safeRedirect(c.req.query("next"));
   // `reauth=1`: a signed-in person is asked to sign in again (fresh sign-in).
   const reauth = c.req.query("reauth") === "1";
   if (c.var.session && !reauth) return c.redirect(next, 302);
+  // A fresh sign-in must reach the same account, so the sign-in service is
+  // offered for it only when it is one of this account's methods.
+  const oidcOnAccount =
+    reauth && c.var.session ? (await listMethods(c.env.DB, c.var.session.userId)).some((m) => m.kind === "oidc") : false;
   return renderPage(
     c,
     LoginPage({
@@ -53,6 +61,9 @@ pageRoutes.get("/login", (c) => {
       github: Boolean(c.env.GITHUB_CLIENT_ID && c.env.GITHUB_CLIENT_SECRET),
       google: Boolean(c.env.GOOGLE_CLIENT_ID && c.env.GOOGLE_CLIENT_SECRET),
       email: Boolean(c.var.deps.emailSender || senderFromEnv(c.env, c.var.deps.fetch)),
+      oidc: oidcConfig(c.env)?.displayName ?? null,
+      // `prompt=login` makes the service ask again, and `auth_time` proves it.
+      oidcFresh: oidcOnAccount,
     }),
   );
 });
@@ -96,6 +107,11 @@ pageRoutes.get("/account", async (c) => {
   )
     .bind(s.accountId)
     .all<DeviceRow>();
+  const methodsQ = c.req.query("methods");
+  const methodsNotice: MethodsNotice =
+    methodsQ === "linked" || methodsQ === "already" || methodsQ === "taken" || methodsQ === "limit" || methodsQ === "removed" || methodsQ === "last" || methodsQ === "fresh"
+      ? methodsQ
+      : null;
   const al = c.req.query("al");
   const notice: ActionLevelsNotice =
     al === "saved" || al === "stale" || al === "locked" || al === "invalid" || al === "unchanged" ? al : null;
@@ -107,6 +123,16 @@ pageRoutes.get("/account", async (c) => {
       deleteError: c.req.query("err") === "delete_confirm",
       actionLevels: await loadDoc(c.env.DB, s.accountId),
       actionLevelsNotice: notice,
+      signInMethods: {
+        methods: await listMethods(c.env.DB, s.userId),
+        notice: methodsNotice,
+        connect: {
+          github: Boolean(c.env.GITHUB_CLIENT_ID && c.env.GITHUB_CLIENT_SECRET),
+          google: Boolean(c.env.GOOGLE_CLIENT_ID && c.env.GOOGLE_CLIENT_SECRET),
+          oidc: oidcConfig(c.env)?.displayName ?? null,
+        },
+        canRemove: isFreshSignIn(s, c.var.deps.now(), FRESH_SIGN_IN_WINDOW_MS),
+      },
     }),
   );
 });
