@@ -64,7 +64,7 @@ const en = {
   "home.saas.link": "Join the waitlist",
 
   "pricing.title": "Plans",
-  "pricing.lead": "Tamma Desktop is a free early preview and includes Tamma AI Lite. Paid Tamma AI Pro plans are coming soon.",
+  "pricing.lead": "Free includes Tamma AI Lite; Pro adds the full Tamma AI engine.",
   "plan.free": "Tamma Desktop",
   "plan.pro": "Tamma AI Pro",
   "plan.team": "Tamma AI Team",
@@ -312,7 +312,7 @@ const ar: Record<MessageKey, string> = {
   "home.saas.link": "انضم إلى قائمة الانتظار",
 
   "pricing.title": "الخطط",
-  "pricing.lead": "Tamma Desktop نسخة تجريبية مبكرة مجانية وتتضمن Tamma AI Lite. خطط Tamma AI Pro المدفوعة قادمة قريباً.",
+  "pricing.lead": "الخطة المجانية تتضمن Tamma AI Lite؛ وخطة Pro تضيف محرك Tamma AI الكامل.",
   "plan.free": "Tamma Desktop",
   "plan.pro": "Tamma AI Pro",
   "plan.team": "Tamma AI Team",

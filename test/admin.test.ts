@@ -226,6 +226,13 @@ describe("Brainalytics admin console", () => {
     expect(payload.brain.cells).toHaveLength(2);
     expect(payload.brain.packs).toHaveLength(2);
     expect(accountId).toBeTruthy();
+
+    // When BETA_PROGRAM=on, free rows in the /admin accounts table show beta access instead of Lite.
+    const betaH = await createHarness({ ADMIN_EMAILS: "admin@example.com", BETA_PROGRAM: "on" });
+    mockBrainAdmin(betaH);
+    const betaAdmin = await betaH.login("admin@example.com");
+    const betaHtml = await (await betaH.request("/admin", { jar: betaAdmin.jar })).text();
+    expect(betaHtml).toContain("Included free during the beta");
   });
 
   it("enforces CSRF and executes cell, pack, and device revoke actions", async () => {

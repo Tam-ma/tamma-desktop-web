@@ -1048,7 +1048,15 @@ export function AdminPage(
                     <td>
                       <span class="pill">{tierLabel(props.locale, acc.seat_tier)}</span>
                     </td>
-                    <td>{acc.tamma_ai_enabled ? tr("account.ai.on") : acc.seat_tier === "free" ? tr("admin.ai.lite") : tr("account.ai.off")}</td>
+                    <td>
+                      {acc.tamma_ai_enabled
+                        ? tr("account.ai.on")
+                        : acc.seat_tier === "free"
+                          ? props.betaOn
+                            ? tr("beta.account")
+                            : tr("admin.ai.lite")
+                          : tr("account.ai.off")}
+                    </td>
                     <td>{fmtDate(props.locale, acc.created_at)}</td>
                   </tr>
                 ))}

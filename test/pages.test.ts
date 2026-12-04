@@ -55,6 +55,8 @@ describe("website & portal pages", () => {
     const on = await createHarness({ STRIPE_SECRET_KEY: "sk_test_x", STRIPE_PRICE_PRO: "price_x" });
     const onHtml = await (await on.request("/pricing")).text();
     expect(onHtml).toContain("Sign in to upgrade");
+    expect(onHtml).toContain("Tamma AI Lite");
+    expect(onHtml).not.toContain("Paid Tamma AI Pro plans are coming soon");
   });
 
   it("switches to Arabic RTL via ?lang=ar and remembers it in a cookie", async () => {
