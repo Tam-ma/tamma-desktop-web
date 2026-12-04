@@ -20,9 +20,19 @@ export interface AssetsFetcher {
   fetch(request: Request): Promise<Response>;
 }
 
+/** A Workers rate-limiting binding (wrangler `ratelimits`). */
+export interface RateLimiter {
+  limit(options: { key: string }): Promise<{ success: boolean }>;
+}
+
 export interface Env {
   DB: Db;
   ASSETS?: AssetsFetcher;
+  /**
+   * Optional per-client limit on `POST /api/v1/test-seats/enroll`. Unset =
+   * no limit beyond the code itself (a miss costs one read and no write).
+   */
+  TEST_SEAT_ENROLL_LIMITER?: RateLimiter;
 
   // ---- plain vars (wrangler.jsonc "vars") ----
   /** "production" | "development" | "test". Anything but "production" enables dev conveniences. */

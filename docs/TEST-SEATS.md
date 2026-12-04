@@ -54,13 +54,22 @@ Replies:
 - `400 { "error": "invalid_request" }`: a malformed body.
 - `400 { "error": "invalid_grant" }`: the code is unknown, used, expired,
   replaced, or its seat is revoked. These all look the same.
-- `401 { "error": "invalid_proof" | "proof_replayed" }`: the key proof is
-  missing or wrong. The code is not used up.
+- `401 { "error": "invalid_proof" }`: the key proof is missing or wrong. The
+  code is not used up. The proof is only checked here; nothing is written.
+- `401 { "error": "proof_replayed" }`: the proof's `jti` was used before. The
+  `jti` is recorded only once the code matches a live one, so a request with
+  an unknown code costs one read and no write.
+- `429 { "error": "slow_down" }` with `Retry-After`: only when the optional
+  `TEST_SEAT_ENROLL_LIMITER` binding is set (see [DEPLOY.md](DEPLOY.md)).
 - `409 { "error": "denied", "reason": "device_revoked" | "device_key_conflict" }`:
   the device id was revoked before, or is bound to another key. Use a new
   device id. The code is not used up.
 
 A test seat keeps one device. Enrolling a new device revokes the previous one.
+
+The device row is written only while the seat is live. A revocation that
+lands mid-enrolment therefore leaves no active device, and the request
+answers `400 invalid_grant`.
 
 ## Seat token
 

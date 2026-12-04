@@ -1,9 +1,12 @@
 import { webcrypto } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { b64urlDecode, b64urlEncode, b64urlJson, sha256, sha256B64url, utf8 } from "../src/lib/crypto";
+import type { Ctx } from "../src/context";
+import { b64urlDecode, b64urlEncode, b64urlJson, hmacSha256, randomToken, sha256, sha256B64url, utf8 } from "../src/lib/crypto";
+import { createSession, SESSION_COOKIE } from "../src/lib/session";
+import { signInWithMethod } from "../src/lib/users";
 import { FRESH_SIGN_IN_WINDOW_MS } from "../src/lib/action-levels";
 import { ENROLLMENT_CODE_TTL_MS, TEST_SEAT_REFRESH_MIN_INTERVAL_MS } from "../src/lib/test-seats";
-import { createHarness, json, type Harness } from "./helpers/harness";
+import { CookieJar, createHarness, json, type Harness } from "./helpers/harness";
 
 const ADMIN = "owner@example.com";
 
@@ -119,6 +122,51 @@ describe("test seats: making them", () => {
     });
   });
 
+  it("can never sign in: no session cookie loads, createSession refuses, and its address is refused by email and OIDC sign-in", async () => {
+    const t = await setup();
+    const { account_id, seat_id } = await t.enrolled();
+    const seatEmail = t.h.db.get<{ email: string }>("SELECT email FROM users WHERE id = ?", seat_id)!.email;
+
+    // A cookie whose hash is a real session row for the seat, sent on a real request: not signed in.
+    const cookieFor = async (userId: string, accountId: string) => {
+      const token = randomToken(32);
+      const idHash = b64urlEncode(await hmacSha256(t.h.env.SESSION_SECRET!, `session:${token}`));
+      t.h.db.raw
+        .prepare("INSERT INTO sessions (id_hash, user_id, account_id, csrf_token, expires_at, created_at) VALUES (?, ?, ?, 'c', ?, ?)")
+        .run(idHash, userId, accountId, t.h.clock.now + 1e9, t.h.clock.now);
+      const jar = new CookieJar();
+      jar.set(SESSION_COOKIE, token);
+      return jar;
+    };
+    expect((await t.h.request("/api/v1/me", { jar: await cookieFor(seat_id, account_id) })).status).toBe(401);
+    // The same forged cookie for a customer does load, so the refusal above is the test seat's.
+    expect((await t.h.request("/api/v1/me", { jar: await cookieFor(t.admin.userId, t.admin.accountId) })).status).toBe(200);
+
+    // createSession itself refuses a test seat, before writing anything.
+    const before = t.h.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM sessions")!.n;
+    const ctx = { env: t.h.env, var: { deps: { now: () => t.h.clock.now }, session: null } } as unknown as Ctx;
+    await expect(createSession(ctx, seat_id, account_id)).rejects.toThrow();
+    expect(t.h.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM sessions")!.n).toBe(before);
+
+    // An email link to its address is refused (the address is taken and never matched).
+    const sent = t.h.email.sent.length;
+    expect((await t.h.postJson("/auth/magic-link/start", { email: seatEmail })).status).toBe(200);
+    const link = new URL(t.h.email.sent[sent]!.link);
+    const jar = new CookieJar();
+    expect((await t.h.request(link.pathname + link.search, { jar })).status).toBe(403);
+    expect(jar.header()).not.toContain(SESSION_COOKIE);
+
+    // So is an OIDC identity claiming the address, and nothing is linked to the seat.
+    const oidc = await signInWithMethod(
+      t.h.env.DB,
+      { kind: "oidc", issuer: "https://auth.example.test", subject: "someone", email: seatEmail },
+      t.h.clock.now,
+    );
+    expect(oidc).toEqual({ ok: false, reason: "email_in_use" });
+    expect(t.h.db.get("SELECT COUNT(*) AS n FROM login_methods WHERE user_id = ?", seat_id)).toEqual({ n: 0 });
+    expect(t.h.db.get("SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?", seat_id)).toEqual({ n: 1 });
+  });
+
   it("fails closed when ADMIN_EMAILS is unset", async () => {
     const h = await createHarness({ ADMIN_EMAILS: undefined });
     const p = await h.login(ADMIN);
@@ -165,6 +213,7 @@ describe("test seats: enrollment codes", () => {
     const res = await t.h.postJson(`/api/v1/admin/test-seats/${made.account_id}/enrollment-code`, {}, { jar: fresh.jar, csrf: fresh.csrf });
     expect(res.status).toBe(200);
     expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("referrer-policy")).toBe("no-referrer");
     const { enrollment_code } = (await res.json()) as { enrollment_code: string };
     expect(enrollment_code).toMatch(/^tse_[A-Za-z0-9_-]{43}$/);
     const dump = JSON.stringify(t.h.db.raw.prepare("SELECT * FROM test_seat_enrollment_codes").all()) +
@@ -182,6 +231,8 @@ describe("test seats: enrollment codes", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("cache-control")).toBe("no-store");
     expect(res.headers.get("location")).toBeNull();
+    // The page's own stricter policy survives the site-wide default.
+    expect(res.headers.get("referrer-policy")).toBe("no-referrer");
     expect(await res.text()).toMatch(/value="tse_[A-Za-z0-9_-]{43}"/);
   });
 
@@ -207,14 +258,105 @@ describe("test seats: enrollment codes", () => {
     const body = (await ok.json()) as Record<string, any>;
     expect(body).toMatchObject({ status: "approved", seat_tier: "pro", tamma_ai_enabled: true, test_seat: true, brain_url: "https://brain.test" });
     expect(claimsOf(body.seat_jwt)).toMatchObject({ test_seat: true, seat_tier: "pro", cnf: { jkt: k.jkt }, sub: expect.any(String) });
-    // The same proof again, and the same code again, are refused.
-    expect((await t.enroll(k, second, replayed)).status).toBe(401);
+    // The same proof again, and the same code again, are refused (the used code is
+    // found first; a replay over a live code is covered below).
+    expect((await t.enroll(k, second, replayed)).status).toBe(400);
     expect((await t.enroll(k, second)).status).toBe(400);
 
     // An expired code is refused too.
     const third = ((await (await t.code(made.account_id)).json()) as { enrollment_code: string }).enrollment_code;
     t.h.clock.now += ENROLLMENT_CODE_TTL_MS + 1;
     expect((await t.enroll(await deviceKey("bench-2"), third)).status).toBe(400);
+  });
+
+  it("a stranger's proof over a code that matches nothing writes nothing", async () => {
+    const t = await setup();
+    await t.enrolled();
+    const k = await deviceKey("bench-9");
+    const count = () => t.h.db.get<{ n: number }>("SELECT (SELECT COUNT(*) FROM device_proof_jtis) + (SELECT COUNT(*) FROM test_seat_events) AS n")!.n;
+    const before = count();
+    for (let i = 0; i < 5; i++) {
+      expect((await t.enroll(k, `tse_${randomToken(32)}`)).status).toBe(400);
+    }
+    expect(count()).toBe(before);
+  });
+
+  it("a proof replayed after a refused enrolment is refused, and the code stays usable", async () => {
+    const t = await setup();
+    const first = await t.enrolled();
+    t.h.clock.now += 1000;
+    const fresh = await t.h.login(ADMIN);
+    const issued = (await (
+      await t.h.postJson(`/api/v1/admin/test-seats/${first.account_id}/enrollment-code`, {}, { jar: fresh.jar, csrf: fresh.csrf })
+    ).json()) as { enrollment_code: string };
+    // Same device id, another key: 409, the proof's jti is used, the code is not.
+    const other = await deviceKey("bench-1");
+    const p = await proof(t.h, other, "/api/v1/test-seats/enroll", issued.enrollment_code);
+    expect((await t.enroll(other, issued.enrollment_code, p)).status).toBe(409);
+    expect((await t.enroll(other, issued.enrollment_code, p)).status).toBe(401);
+    expect((await t.enroll(await deviceKey("bench-3"), issued.enrollment_code)).status).toBe(200);
+  });
+
+  it("two devices racing with one code: exactly one wins", async () => {
+    const t = await setup();
+    const made = (await (await t.create("paid")).json()) as { account_id: string };
+    const { enrollment_code } = (await (await t.code(made.account_id)).json()) as { enrollment_code: string };
+    const keys = await Promise.all(["race-1", "race-2", "race-3"].map(deviceKey));
+    const res = await Promise.all(keys.map((k) => t.enroll(k, enrollment_code)));
+    expect(res.map((r) => r.status).sort()).toEqual([200, 400, 400]);
+    expect(t.h.db.get("SELECT COUNT(*) AS n FROM desktop_devices WHERE account_id = ? AND revoked_at IS NULL", made.account_id)).toEqual({ n: 1 });
+    expect(t.h.db.get("SELECT COUNT(*) AS n FROM test_seat_events WHERE account_id = ? AND kind = 'enrolled'", made.account_id)).toEqual({ n: 1 });
+  });
+
+  it("a revocation landing mid-enrolment leaves no active device and issues nothing", async () => {
+    for (const at of ["UPDATE test_seat_enrollment_codes SET used_at", "INSERT INTO desktop_devices"]) {
+      const t = await setup();
+      const made = (await (await t.create("paid")).json()) as { account_id: string };
+      const { enrollment_code } = (await (await t.code(made.account_id)).json()) as { enrollment_code: string };
+      // Revoke the seat right after the statement `at` runs.
+      const db = t.h.db;
+      const prepare = db.prepare.bind(db);
+      db.prepare = (sql: string) => {
+        const st = prepare(sql);
+        if (!sql.includes(at)) return st;
+        const revokeAfter = <T>(v: T) => {
+          db.raw.prepare("UPDATE test_seats SET revoked_at = ? WHERE account_id = ?").run(t.h.clock.now, made.account_id);
+          return v;
+        };
+        return {
+          bind: (...a: unknown[]) => {
+            const b = st.bind(...a);
+            return { ...b, bind: b.bind.bind(b), first: async () => revokeAfter(await b.first()), run: async () => revokeAfter(await b.run()), all: b.all.bind(b) } as typeof b;
+          },
+        } as typeof st;
+      };
+      const res = await t.enroll(await deviceKey("bench-1"), enrollment_code);
+      db.prepare = prepare;
+      expect(res.status, at).toBe(400);
+      expect(await res.json()).toEqual({ error: "invalid_grant" });
+      expect(t.h.db.get("SELECT COUNT(*) AS n FROM desktop_devices WHERE account_id = ? AND revoked_at IS NULL", made.account_id), at).toEqual({ n: 0 });
+      expect(t.h.db.get("SELECT COUNT(*) AS n FROM test_seat_events WHERE account_id = ? AND kind = 'enrolled'", made.account_id)).toEqual({ n: 0 });
+    }
+  });
+
+  it("an optional per-client limiter answers 429 before any work", async () => {
+    let allowed = 1;
+    const keys: string[] = [];
+    const t = await setup({
+      TEST_SEAT_ENROLL_LIMITER: {
+        limit: async ({ key }) => {
+          keys.push(key);
+          return { success: allowed-- > 0 };
+        },
+      },
+    });
+    const k = await deviceKey("bench-1");
+    expect((await t.enroll(k, `tse_${randomToken(32)}`)).status).toBe(400);
+    const limited = await t.enroll(k, `tse_${randomToken(32)}`);
+    expect(limited.status).toBe(429);
+    expect(await limited.json()).toEqual({ error: "slow_down" });
+    expect(limited.headers.get("retry-after")).toBe("60");
+    expect(keys).toHaveLength(2);
   });
 
   it("a new enrollment replaces the seat's previous device", async () => {

@@ -16,7 +16,7 @@ import { Hono } from "hono";
 import type { AppEnv, Ctx } from "../context";
 import { isAdminSession } from "../lib/admin";
 import { ctEqual, randomId, sha256B64url } from "../lib/crypto";
-import { verifyKeyProof } from "../lib/device-auth";
+import { checkKeyProof, recordKeyProof } from "../lib/device-auth";
 import { FRESH_SIGN_IN_WINDOW_MS } from "../lib/action-levels";
 import { apiError, isFormRequest, readFields, str } from "../lib/http";
 import { getKeyring } from "../lib/seat";
@@ -174,8 +174,19 @@ testSeatDeviceRoutes.post("/enroll", async (c) => {
   const keyThumbprint = body.key_thumbprint;
   const now = c.var.deps.now();
 
-  // Possession of the key being bound, over this very code.
-  const proof = await verifyKeyProof(c, { keyThumbprint, deviceId, boundSecret: code });
+  // Optional per-client limit (a Workers rate-limiting binding), before any work.
+  const limiter = c.env.TEST_SEAT_ENROLL_LIMITER;
+  if (limiter) {
+    const key = c.req.header("cf-connecting-ip") ?? "unknown";
+    if (!(await limiter.limit({ key })).success) {
+      c.header("Retry-After", "60");
+      return apiError(c, 429, "slow_down");
+    }
+  }
+
+  // Possession of the key being bound, over this very code. Only checked
+  // here: nothing is written until the code matches a live one.
+  const proof = await checkKeyProof(c, { keyThumbprint, deviceId, boundSecret: code });
   if (!proof.ok) return apiError(c, 401, proof.error);
 
   // Unknown, expired, used and revoked codes all look the same.
@@ -188,6 +199,8 @@ testSeatDeviceRoutes.post("/enroll", async (c) => {
     .bind(codeHash, now)
     .first<{ account_id: string }>();
   if (!found) return apiError(c, 400, "invalid_grant");
+  // The proof is single use (the code stays unused if it was replayed).
+  if (!(await recordKeyProof(c, proof.jtiKey))) return apiError(c, 401, "proof_replayed");
   const seat = (await testSeatOfAccount(c.env.DB, found.account_id)) as TestSeatRow;
 
   // Same tombstone rules as the device flow: a revoked device id never comes
@@ -220,32 +233,43 @@ testSeatDeviceRoutes.post("/enroll", async (c) => {
   const refreshToken = newRefreshToken(familyId);
   const refreshHash = await sha256B64url(refreshToken);
   const label = sanitizeLabel(body.label) ?? seat.label;
-  if (existing) {
-    await c.env.DB.prepare(
-      `UPDATE desktop_devices SET label = ?, refresh_family_id = ?, refresh_token_hash = ?, refresh_expires_at = ?, last_seen_at = ?
-        WHERE id = ? AND revoked_at IS NULL`,
-    )
-      .bind(label, familyId, refreshHash, now + REFRESH_TTL_MS, now, existing.id)
-      .run();
-  } else {
-    await c.env.DB.prepare(
-      `INSERT INTO desktop_devices
-         (id, user_id, account_id, device_id, key_thumbprint, label, refresh_family_id, refresh_token_hash,
-          refresh_expires_at, revoked_at, last_seen_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
-    )
-      .bind(randomId("dev"), seat.user_id, seat.account_id, deviceId, keyThumbprint, label, familyId, refreshHash, now + REFRESH_TTL_MS, now, now)
-      .run();
-  }
-  await recordTestSeatEvent(c.env.DB, { accountId: seat.account_id, kind: "enrolled", now, deviceId });
+  // Written only while the seat is live, so a revocation racing this request
+  // never leaves an active device behind (revocation revokes the rows it sees;
+  // this refuses to write once it has run).
+  const live = "EXISTS (SELECT 1 FROM test_seats WHERE account_id = ? AND revoked_at IS NULL)";
+  const wrote = existing
+    ? await c.env.DB.prepare(
+        `UPDATE desktop_devices SET label = ?, refresh_family_id = ?, refresh_token_hash = ?, refresh_expires_at = ?, last_seen_at = ?
+          WHERE id = ? AND revoked_at IS NULL AND ${live}`,
+      )
+        .bind(label, familyId, refreshHash, now + REFRESH_TTL_MS, now, existing.id, seat.account_id)
+        .run()
+    : await c.env.DB.prepare(
+        `INSERT INTO desktop_devices
+           (id, user_id, account_id, device_id, key_thumbprint, label, refresh_family_id, refresh_token_hash,
+            refresh_expires_at, revoked_at, last_seen_at, created_at)
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ? WHERE ${live}`,
+      )
+        .bind(randomId("dev"), seat.user_id, seat.account_id, deviceId, keyThumbprint, label, familyId, refreshHash, now + REFRESH_TTL_MS, now, now, seat.account_id)
+        .run();
+  if ((wrote.meta.changes ?? 0) === 0) return apiError(c, 400, "invalid_grant");
 
   let minted;
   try {
     minted = await mint(c, { userId: seat.user_id, accountId: seat.account_id, keyThumbprint });
   } catch (e) {
-    if (e instanceof TestSeatRevokedError) return apiError(c, 400, "invalid_grant");
+    if (e instanceof TestSeatRevokedError) {
+      // Revoked between the write and the mint: leave nothing active.
+      await c.env.DB.prepare(
+        "UPDATE desktop_devices SET revoked_at = COALESCE(revoked_at, ?), refresh_token_hash = NULL WHERE account_id = ? AND device_id = ?",
+      )
+        .bind(now, seat.account_id, deviceId)
+        .run();
+      return apiError(c, 400, "invalid_grant");
+    }
     throw e;
   }
+  await recordTestSeatEvent(c.env.DB, { accountId: seat.account_id, kind: "enrolled", now, deviceId });
   return c.json({
     status: "approved",
     ...minted,

@@ -59,13 +59,17 @@ export type KeyProofError = "invalid_proof" | "proof_replayed";
  * holds only as a thumbprint): the same `x-tamma-dpop` / `x-tamma-device-key`
  * format as above, but `ath` is the SHA-256 of `boundSecret` (the enrollment
  * code or refresh value the request carries) instead of a seat token. The key
- * must hash to `keyThumbprint` and the proof must name `deviceId`. The `jti`
- * is single use.
+ * must hash to `keyThumbprint` and the proof must name `deviceId`.
+ *
+ * This only checks; it writes nothing. The `jti` is made single use by
+ * {@link recordKeyProof}, which a caller runs once the request is known to be
+ * worth a write (for example once the enrollment code matched), so a stranger
+ * with any key pair cannot make the site write for random codes.
  */
-export async function verifyKeyProof(
+export async function checkKeyProof(
   c: Ctx,
   expect: { keyThumbprint: string; deviceId: string; boundSecret: string },
-): Promise<{ ok: true } | { ok: false; error: KeyProofError }> {
+): Promise<{ ok: true; jtiKey: string } | { ok: false; error: "invalid_proof" }> {
   const bad = { ok: false as const, error: "invalid_proof" as const };
   const now = c.var.deps.now();
   const proof = c.req.header(DPOP_HEADER) ?? "";
@@ -94,10 +98,25 @@ export async function verifyKeyProof(
   if (typeof p.iat_ms !== "number" || Math.abs(p.iat_ms - now) > PROOF_MAX_SKEW_MS) return bad;
   if (!isJti(p.jti) || typeof p.device_id !== "string" || !ctEqual(p.device_id, expect.deviceId)) return bad;
   if (typeof p.ath !== "string" || !ctEqual(p.ath, await sha256B64url(expect.boundSecret))) return bad;
+  return { ok: true, jtiKey: `${expect.keyThumbprint}:${p.jti}` };
+}
+
+/** Use up a checked proof's `jti`. False if it was already used (a replay). */
+export async function recordKeyProof(c: Ctx, jtiKey: string): Promise<boolean> {
   const res = await c.env.DB.prepare("INSERT INTO device_proof_jtis (jti, expires_at) VALUES (?, ?) ON CONFLICT(jti) DO NOTHING")
-    .bind(`${expect.keyThumbprint}:${p.jti}`, now + 2 * PROOF_MAX_SKEW_MS)
+    .bind(jtiKey, c.var.deps.now() + 2 * PROOF_MAX_SKEW_MS)
     .run();
-  if ((res.meta.changes ?? 0) === 0) return { ok: false, error: "proof_replayed" };
+  return (res.meta.changes ?? 0) > 0;
+}
+
+/** {@link checkKeyProof} and {@link recordKeyProof} together. */
+export async function verifyKeyProof(
+  c: Ctx,
+  expect: { keyThumbprint: string; deviceId: string; boundSecret: string },
+): Promise<{ ok: true } | { ok: false; error: KeyProofError }> {
+  const checked = await checkKeyProof(c, expect);
+  if (!checked.ok) return checked;
+  if (!(await recordKeyProof(c, checked.jtiKey))) return { ok: false, error: "proof_replayed" };
   return { ok: true };
 }
 

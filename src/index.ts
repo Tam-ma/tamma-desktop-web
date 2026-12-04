@@ -71,7 +71,8 @@ export function createApp(overrides: Partial<Deps> = {}) {
     await next();
     c.header("Content-Security-Policy", contentSecurityPolicy(c.env));
     c.header("X-Content-Type-Options", "nosniff");
-    c.header("Referrer-Policy", "strict-origin-when-cross-origin");
+    // A route may ask for a stricter policy (the enrollment-code page asks for `no-referrer`).
+    if (!c.res.headers.has("Referrer-Policy")) c.header("Referrer-Policy", "strict-origin-when-cross-origin");
     c.header("X-Frame-Options", "DENY");
     c.header("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
     c.header("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
