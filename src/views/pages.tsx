@@ -385,7 +385,7 @@ export interface SignInMethodsView {
   methods: LoginMethodRow[];
   notice: MethodsNotice;
   /** Providers that can be linked here; `oidc` is the configured service's display name. */
-  connect: { github: boolean; google: boolean; oidc: string | null };
+  connect: { github: boolean; google: boolean; oidc: string | null; oidcIssuer: string | null };
   /** Removing needs a fresh sign-in. */
   canRemove: boolean;
 }
@@ -442,7 +442,7 @@ function SignInMethodsSection(props: { locale: Locale; csrf: string; view: SignI
         </p>
       ) : null}
       <div class="row">
-        {connect.oidc && !has("oidc") ? (
+        {connect.oidc && !methods.some((m) => m.kind === "oidc" && m.issuer === connect.oidcIssuer) ? (
           <form method="post" action="/auth/oidc/link">
             <input type="hidden" name="csrf_token" value={props.csrf} />
             <button class="btn" type="submit">

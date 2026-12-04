@@ -38,7 +38,7 @@ export interface VerifiedMethod {
 export type SignInResult =
   | { ok: true; userId: string; accountId: string; created: boolean }
   /** `email_in_use`: the email belongs to another account (never merged). `no_email`: a new account needs a verified email. */
-  | { ok: false; reason: "email_in_use" | "no_email" };
+  | { ok: false; reason: "email_in_use" | "no_email" | "disabled" };
 
 export type LinkResult = "linked" | "already_linked" | "taken" | "kind_limit";
 
@@ -54,12 +54,21 @@ export interface LoginMethodRow {
 /** Kinds a person may link at most once (one GitHub account, one identity per OIDC issuer). */
 const ONE_PER_ACCOUNT: ReadonlySet<MethodKind> = new Set(["github", "oidc", "google"]);
 
-async function findMethodOwner(db: Db, m: VerifiedMethod): Promise<string | null> {
-  const row = await db
-    .prepare("SELECT user_id FROM login_methods WHERE kind = ? AND issuer = ? AND subject = ?")
+async function findMethod(db: Db, m: VerifiedMethod): Promise<{ user_id: string; disabled_at: number | null } | null> {
+  return db
+    .prepare("SELECT user_id, disabled_at FROM login_methods WHERE kind = ? AND issuer = ? AND subject = ?")
     .bind(m.kind, m.issuer, m.subject)
-    .first<{ user_id: string }>();
-  return row?.user_id ?? null;
+    .first<{ user_id: string; disabled_at: number | null }>();
+}
+
+async function findMethodOwner(db: Db, m: VerifiedMethod): Promise<string | null> {
+  return (await findMethod(db, m))?.user_id ?? null;
+}
+
+/** Whether the sign-in service disabled one of this person's identities (account events). */
+export async function isUserDisabled(db: Db, userId: string): Promise<boolean> {
+  const row = await db.prepare("SELECT 1 AS x FROM login_methods WHERE user_id = ? AND disabled_at IS NOT NULL LIMIT 1").bind(userId).first();
+  return row !== null;
 }
 
 async function accountOf(db: Db, userId: string): Promise<string | null> {
@@ -81,7 +90,10 @@ function isUniqueViolation(e: unknown): boolean {
 /** Sign in with a verified method: its linked account, or a brand-new one. Never matches by email. */
 export async function signInWithMethod(db: Db, m: VerifiedMethod, now: number): Promise<SignInResult> {
   for (let attempt = 0; attempt < 2; attempt++) {
-    const owner = await findMethodOwner(db, m);
+    const found = await findMethod(db, m);
+    // The service disabled this identity: no sign-in until it says otherwise.
+    if (found?.disabled_at != null) return { ok: false, reason: "disabled" };
+    const owner = found?.user_id ?? null;
     if (owner) {
       const accountId = await accountOf(db, owner);
       if (!accountId) throw new Error("account missing for linked method");

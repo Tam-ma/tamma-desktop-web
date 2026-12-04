@@ -256,7 +256,9 @@ const LINK_NOTICE: Record<LinkResult, string> = {
 };
 
 function signInRefused(c: Ctx, r: Extract<SignInResult, { ok: false }>) {
-  return r.reason === "email_in_use" ? errorPage(c, "error.emailInUse", 403) : errorPage(c, "error.unverified", 400);
+  if (r.reason === "email_in_use") return errorPage(c, "error.emailInUse", 403);
+  if (r.reason === "disabled") return errorPage(c, "error.disabled", 403);
+  return errorPage(c, "error.unverified", 400);
 }
 
 for (const provider of PROVIDERS) {

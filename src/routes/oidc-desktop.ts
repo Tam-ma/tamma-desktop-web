@@ -20,9 +20,10 @@ import type { AppEnv } from "../context";
 import { apiError, readFields, str } from "../lib/http";
 import { discover, OidcDiscoveryError, oidcConfig, verifierFor } from "../lib/oidc";
 import { CLOCK_LEEWAY_S, OidcTokenError } from "../lib/oidc-jwt";
+import { getKeyring } from "../lib/seat";
 import { signInWithMethod } from "../lib/users";
-import { isKeyThumbprint, isValidId, sanitizeLabel } from "../lib/validate";
-import { enrollDevice } from "./device";
+import { isKeyThumbprint, isValidId, normalizeEmail, sanitizeLabel } from "../lib/validate";
+import { enrollDevice, signingUnavailable } from "./device";
 
 export const oidcDesktopRoutes = new Hono<AppEnv>();
 
@@ -67,27 +68,38 @@ oidcDesktopRoutes.post("/device/oidc/exchange", async (c) => {
   }
   if (!identity.jti) return apiError(c, 401, "invalid_token");
 
+  // Fail before using the token up if seats can't be signed (misconfiguration).
+  try {
+    await getKeyring(c.env.SEAT_SIGNING_KEYS_JSON);
+  } catch (e) {
+    return signingUnavailable(c, e);
+  }
+  // Each access token is used once, before anything else happens: a replayed
+  // token never creates an account, and a token spent on a refused device
+  // can't be tried against another device id.
+  const used = await c.env.DB.prepare("INSERT OR IGNORE INTO device_proof_jtis (jti, expires_at) VALUES (?, ?)")
+    .bind(`oidc:${cfg.issuer}:${identity.jti}`, (identity.exp + CLOCK_LEEWAY_S) * 1000)
+    .run();
+  if ((used.meta.changes ?? 0) !== 1) return apiError(c, 401, "token_used");
+
   const result = await signInWithMethod(
     c.env.DB,
-    { kind: "oidc", issuer: cfg.issuer, subject: identity.id, email: identity.email ? identity.email.trim().toLowerCase() : null },
+    { kind: "oidc", issuer: cfg.issuer, subject: identity.id, email: normalizeEmail(identity.email) },
     now,
   );
-  if (!result.ok) return apiError(c, result.reason === "email_in_use" ? 409 : 400, result.reason);
+  if (!result.ok) {
+    const status = result.reason === "email_in_use" ? 409 : result.reason === "disabled" ? 403 : 400;
+    return apiError(c, status, result.reason === "disabled" ? "account_disabled" : result.reason);
+  }
 
-  const jtiKey = `oidc:${cfg.issuer}:${identity.jti}`;
   const enrolled = await enrollDevice(c, {
     userId: result.userId,
     accountId: result.accountId,
     deviceId: body.device_id,
     keyThumbprint: body.key_thumbprint,
     label,
-    // Each access token enrolls a device once.
-    consume: async () => {
-      const r = await c.env.DB.prepare("INSERT OR IGNORE INTO device_proof_jtis (jti, expires_at) VALUES (?, ?)")
-        .bind(jtiKey, (identity.exp + CLOCK_LEEWAY_S) * 1000)
-        .run();
-      return (r.meta.changes ?? 0) === 1;
-    },
+    // Already used up above.
+    consume: async () => true,
   });
   if (enrolled.kind === "consumed") return apiError(c, 401, "token_used");
   if (enrolled.kind === "unavailable") return enrolled.response;

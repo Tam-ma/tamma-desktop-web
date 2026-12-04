@@ -48,8 +48,11 @@ pageRoutes.get("/login", async (c) => {
   if (c.var.session && !reauth) return c.redirect(next, 302);
   // A fresh sign-in must reach the same account, so the sign-in service is
   // offered for it only when it is one of this account's methods.
+  const issuer = oidcConfig(c.env)?.issuer ?? null;
   const oidcOnAccount =
-    reauth && c.var.session ? (await listMethods(c.env.DB, c.var.session.userId)).some((m) => m.kind === "oidc") : false;
+    reauth && c.var.session && issuer
+      ? (await listMethods(c.env.DB, c.var.session.userId)).some((m) => m.kind === "oidc" && m.issuer === issuer)
+      : false;
   return renderPage(
     c,
     LoginPage({
@@ -130,6 +133,7 @@ pageRoutes.get("/account", async (c) => {
           github: Boolean(c.env.GITHUB_CLIENT_ID && c.env.GITHUB_CLIENT_SECRET),
           google: Boolean(c.env.GOOGLE_CLIENT_ID && c.env.GOOGLE_CLIENT_SECRET),
           oidc: oidcConfig(c.env)?.displayName ?? null,
+          oidcIssuer: oidcConfig(c.env)?.issuer ?? null,
         },
         canRemove: isFreshSignIn(s, c.var.deps.now(), FRESH_SIGN_IN_WINDOW_MS),
       },

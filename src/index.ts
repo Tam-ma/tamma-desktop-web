@@ -11,6 +11,7 @@ import { meRoutes, wellKnownRoutes } from "./routes/api";
 import { authRoutes } from "./routes/auth";
 import { billingRoutes } from "./routes/billing";
 import { deviceRoutes } from "./routes/device";
+import { oidcEventRoutes } from "./routes/oidc-events";
 import { oidcDesktopRoutes } from "./routes/oidc-desktop";
 import { pageRoutes } from "./routes/pages";
 import { pickLocale } from "./views/i18n";
@@ -78,6 +79,7 @@ export function createApp(overrides: Partial<Deps> = {}) {
 
   app.get("/healthz", (c) => c.json({ ok: true }));
   app.route("/.well-known", wellKnownRoutes);
+  app.route("/auth/oidc", oidcEventRoutes);
   app.route("/auth", authRoutes);
   app.route("/api/v1", meRoutes);
   app.route("/api/v1", deviceRoutes);

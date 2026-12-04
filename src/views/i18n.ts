@@ -158,6 +158,7 @@ const en = {
   "error.forbidden": "You do not have permission to access this page.",
   "error.unconfigured": "This sign-in method is not configured.",
   "error.emailInUse": "This email address already belongs to a Tamma account that signs in another way. Sign in the way you did before, then add this sign-in method on your account page.",
+  "error.disabled": "This sign-in is turned off at the sign-in service. Contact support if you think this is a mistake.",
   "error.linkSession": "To add a sign-in method, stay signed in to the same account in this browser, then try again.",
 
   "admin.title": "Brainalytics Admin",
@@ -384,6 +385,7 @@ const ar: Record<MessageKey, string> = {
   "error.forbidden": "ليست لديك صلاحية للوصول إلى هذه الصفحة.",
   "error.unconfigured": "طريقة تسجيل الدخول هذه غير مهيأة.",
   "error.emailInUse": "هذا البريد الإلكتروني يخص حساب Tamma يسجّل الدخول بطريقة أخرى. سجّل الدخول كما فعلت من قبل، ثم أضف طريقة تسجيل الدخول هذه من صفحة حسابك.",
+  "error.disabled": "تسجيل الدخول هذا موقوف لدى خدمة تسجيل الدخول. تواصل مع الدعم إن كنت تظن أن هذا خطأ.",
   "error.linkSession": "لإضافة طريقة تسجيل دخول، ابقَ مسجلاً في الحساب نفسه في هذا المتصفح ثم حاول مجدداً.",
 
   "admin.title": "لوحة إدارة Brainalytics",

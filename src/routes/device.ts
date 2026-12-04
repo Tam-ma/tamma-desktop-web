@@ -28,6 +28,7 @@ import {
   USER_CODE_ALPHABET,
 } from "../lib/validate";
 import { isBetaOn } from "../lib/beta";
+import { isUserDisabled } from "../lib/users";
 
 export const DEVICE_CODE_TTL_SECONDS = 600;
 export const POLL_INTERVAL_SECONDS = 5;
@@ -122,7 +123,7 @@ async function mint(c: Ctx, seat: { userId: string; accountId: string; keyThumbp
   };
 }
 
-function signingUnavailable(c: Ctx, e: unknown) {
+export function signingUnavailable(c: Ctx, e: unknown) {
   if (e instanceof SeatKeyConfigError) {
     console.error("seat signing keys misconfigured");
     return apiError(c, 503, "issuer_unavailable");
@@ -292,7 +293,7 @@ deviceRoutes.post("/device/poll", async (c) => {
 
 export type EnrollResult =
   | { kind: "approved"; body: Record<string, unknown> }
-  | { kind: "denied"; reason: "device_revoked" | "device_key_conflict" }
+  | { kind: "denied"; reason: "device_revoked" | "device_key_conflict" | "account_disabled" }
   /** The single-use grant was already used. */
   | { kind: "consumed" }
   | { kind: "unavailable"; response: Response };
@@ -326,6 +327,11 @@ export async function enrollDevice(
   if (existing && (existing.revoked_at !== null || !ctEqual(existing.key_thumbprint, input.keyThumbprint))) {
     await input.onConflict?.();
     return { kind: "denied", reason: existing.revoked_at !== null ? "device_revoked" : "device_key_conflict" };
+  }
+  // The sign-in service disabled this person (account events): no new seat.
+  if (await isUserDisabled(c.env.DB, userId)) {
+    await input.onConflict?.();
+    return { kind: "denied", reason: "account_disabled" };
   }
 
   // Fail before consuming if the issuer cannot sign (misconfiguration).
@@ -384,6 +390,8 @@ deviceRoutes.post("/token/refresh", async (c) => {
   const deviceOk = ctEqual(device.device_id, body.device_id);
   const keyOk = ctEqual(device.key_thumbprint, body.key_thumbprint);
   if (!deviceOk || !keyOk || device.revoked_at !== null) return apiError(c, 401, "invalid_grant");
+  // Fallback for account events: a disabled person's devices get no new seat.
+  if (await isUserDisabled(c.env.DB, device.user_id)) return apiError(c, 401, "account_disabled");
 
   try {
     await getKeyring(c.env.SEAT_SIGNING_KEYS_JSON);
