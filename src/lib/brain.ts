@@ -24,6 +24,10 @@ export interface BrainAnalyticsTotals {
   cell_failures: number;
   audit_written: number;
   audit_dropped: number;
+  /** Owner-made test seats' runs, kept out of `runs_started` (older tamma-brain: absent). */
+  test_seat_runs_started?: number;
+  test_seat_children_spawned?: number;
+  test_seat_rate_limited?: number;
 }
 
 export interface BrainRouteMetrics {

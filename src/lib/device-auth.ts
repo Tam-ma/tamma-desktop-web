@@ -52,6 +52,74 @@ function isJti(v: unknown): v is string {
   return true;
 }
 
+export type KeyProofError = "invalid_proof" | "proof_replayed";
+
+/**
+ * Check a proof signed by a device key that this site does not hold yet (or
+ * holds only as a thumbprint): the same `x-tamma-dpop` / `x-tamma-device-key`
+ * format as above, but `ath` is the SHA-256 of `boundSecret` (the enrollment
+ * code or refresh value the request carries) instead of a seat token. The key
+ * must hash to `keyThumbprint` and the proof must name `deviceId`.
+ *
+ * This only checks; it writes nothing. The `jti` is made single use by
+ * {@link recordKeyProof}, which a caller runs once the request is known to be
+ * worth a write (for example once the enrollment code matched), so a stranger
+ * with any key pair cannot make the site write for random codes.
+ */
+export async function checkKeyProof(
+  c: Ctx,
+  expect: { keyThumbprint: string; deviceId: string; boundSecret: string },
+): Promise<{ ok: true; jtiKey: string } | { ok: false; error: "invalid_proof" }> {
+  const bad = { ok: false as const, error: "invalid_proof" as const };
+  const now = c.var.deps.now();
+  const proof = c.req.header(DPOP_HEADER) ?? "";
+  const pub = b64urlDecode(c.req.header(DEVICE_KEY_HEADER) ?? "");
+  if (!pub || pub.length !== 32 || proof.length === 0 || proof.length > 4096) return bad;
+  if (!ctEqual(b64urlEncode(await sha256(pub)), expect.keyThumbprint)) return bad;
+  const dot = proof.indexOf(".");
+  if (dot <= 0 || dot !== proof.lastIndexOf(".")) return bad;
+  const payloadB64 = proof.slice(0, dot);
+  const sig = b64urlDecode(proof.slice(dot + 1));
+  const payloadBytes = b64urlDecode(payloadB64);
+  if (!sig || sig.length !== 64 || !payloadBytes) return bad;
+  try {
+    const vk = await crypto.subtle.importKey("raw", pub, { name: "Ed25519" }, false, ["verify"]);
+    if (!(await crypto.subtle.verify({ name: "Ed25519" }, vk, sig, utf8(payloadB64)))) return bad;
+  } catch {
+    return bad;
+  }
+  let p: ProofClaims;
+  try {
+    p = JSON.parse(new TextDecoder().decode(payloadBytes)) as ProofClaims;
+  } catch {
+    return bad;
+  }
+  if (p.htm !== c.req.method.toUpperCase() || p.htu !== c.req.path) return bad;
+  if (typeof p.iat_ms !== "number" || Math.abs(p.iat_ms - now) > PROOF_MAX_SKEW_MS) return bad;
+  if (!isJti(p.jti) || typeof p.device_id !== "string" || !ctEqual(p.device_id, expect.deviceId)) return bad;
+  if (typeof p.ath !== "string" || !ctEqual(p.ath, await sha256B64url(expect.boundSecret))) return bad;
+  return { ok: true, jtiKey: `${expect.keyThumbprint}:${p.jti}` };
+}
+
+/** Use up a checked proof's `jti`. False if it was already used (a replay). */
+export async function recordKeyProof(c: Ctx, jtiKey: string): Promise<boolean> {
+  const res = await c.env.DB.prepare("INSERT INTO device_proof_jtis (jti, expires_at) VALUES (?, ?) ON CONFLICT(jti) DO NOTHING")
+    .bind(jtiKey, c.var.deps.now() + 2 * PROOF_MAX_SKEW_MS)
+    .run();
+  return (res.meta.changes ?? 0) > 0;
+}
+
+/** {@link checkKeyProof} and {@link recordKeyProof} together. */
+export async function verifyKeyProof(
+  c: Ctx,
+  expect: { keyThumbprint: string; deviceId: string; boundSecret: string },
+): Promise<{ ok: true } | { ok: false; error: KeyProofError }> {
+  const checked = await checkKeyProof(c, expect);
+  if (!checked.ok) return checked;
+  if (!(await recordKeyProof(c, checked.jtiKey))) return { ok: false, error: "proof_replayed" };
+  return { ok: true };
+}
+
 /**
  * Authenticate a device request. With `singleUse`, the proof's `jti` is
  * recorded and a second use is refused (all writes).

@@ -5,7 +5,7 @@
  * `SeatVerifier::verify_uncached`):
  *   header  { alg: "EdDSA", typ: "JWT", kid }
  *   payload { iss, aud: "tamma-brain", sub, tid, iat, nbf, exp, seat_tier,
- *             tamma_ai_enabled, surface: "desktop", cnf: { jkt } }
+ *             tamma_ai_enabled, surface: "desktop", cnf: { jkt }, test_seat? }
  *   sig     Ed25519 over ASCII(b64url(header) + "." + b64url(payload))
  * `sub` (seat) and `tid` (tenant) must satisfy `is_valid_id`.
  */
@@ -29,6 +29,8 @@ export interface SeatClaims {
   tamma_ai_enabled: boolean;
   surface: "desktop";
   cnf: { jkt: string };
+  /** Present (and true) only on an owner-made test seat; see docs/TEST-SEATS.md. */
+  test_seat?: true;
 }
 
 /** One entry of `SEAT_SIGNING_KEYS_JSON.keys`. */
@@ -112,6 +114,8 @@ export interface MintInput {
   keyThumbprint: string;
   nowMs: number;
   ttlSeconds: number;
+  /** Mark the token as an owner-made test seat's (`test_seat: true`). */
+  testSeat?: boolean;
 }
 
 export async function mintSeatJwt(
@@ -134,6 +138,7 @@ export async function mintSeatJwt(
     tamma_ai_enabled: input.tammaAiEnabled && input.seatTier !== "free",
     surface: "desktop",
     cnf: { jkt: input.keyThumbprint },
+    ...(input.testSeat === true ? { test_seat: true as const } : {}),
   };
   const signingInput = `${b64urlJson({ alg: "EdDSA", typ: "JWT", kid: ring.activeKid })}.${b64urlJson(claims)}`;
   const sig = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, ring.signingKey, utf8(signingInput)));

@@ -26,6 +26,7 @@ import { csrfOk } from "../lib/session";
 import { isValidId, sanitizeLabel } from "../lib/validate";
 import { AdminPage, ErrorPage, type AdminAccountRow, type AdminDeviceRow, type D1AdminSummary } from "../views/pages";
 import { pageProps, renderPage } from "../views/render";
+import { listTestSeats } from "./test-seats";
 
 function isValidPackVersion(v: unknown): v is string {
   if (typeof v !== "string" || v.length < 3 || v.length > 257) return false;
@@ -51,29 +52,35 @@ function parseBoundedInt(v: unknown, fallback: number, min: number, max: number)
   return n;
 }
 
+const NOT_TEST_ACCOUNT = "id NOT IN (SELECT account_id FROM test_seats)";
+
 export async function loadD1Summary(c: Ctx): Promise<{
   summary: D1AdminSummary;
   accounts: AdminAccountRow[];
   devices: AdminDeviceRow[];
 }> {
   const [tierRows, aiRow, devRow, accountRows, deviceRows] = await Promise.all([
-    c.env.DB.prepare("SELECT seat_tier, COUNT(*) AS cnt FROM accounts GROUP BY seat_tier").all<{
+    // Test seats are not customers: they are left out of every count and
+    // list here and shown in their own section instead.
+    c.env.DB.prepare(`SELECT seat_tier, COUNT(*) AS cnt FROM accounts WHERE ${NOT_TEST_ACCOUNT} GROUP BY seat_tier`).all<{
       seat_tier: string;
       cnt: number;
     }>(),
     c.env.DB.prepare(
-      "SELECT COUNT(*) AS cnt FROM accounts WHERE tamma_ai_enabled = 1 AND seat_tier != 'free'",
+      `SELECT COUNT(*) AS cnt FROM accounts WHERE tamma_ai_enabled = 1 AND seat_tier != 'free' AND ${NOT_TEST_ACCOUNT}`,
     ).first<{ cnt: number }>(),
     c.env.DB.prepare(
       `SELECT
          SUM(CASE WHEN revoked_at IS NULL THEN 1 ELSE 0 END) AS active_cnt,
          SUM(CASE WHEN revoked_at IS NOT NULL THEN 1 ELSE 0 END) AS revoked_cnt
-       FROM desktop_devices`,
+       FROM desktop_devices
+      WHERE account_id NOT IN (SELECT account_id FROM test_seats)`,
     ).first<{ active_cnt: number | null; revoked_cnt: number | null }>(),
     c.env.DB.prepare(
       `SELECT a.id AS account_id, u.email, a.seat_tier, a.tamma_ai_enabled, a.subscription_status, a.created_at
          FROM accounts a
          JOIN users u ON u.id = a.owner_user_id
+        WHERE a.id NOT IN (SELECT account_id FROM test_seats)
         ORDER BY a.created_at DESC
         LIMIT 20`,
     ).all<{
@@ -88,7 +95,7 @@ export async function loadD1Summary(c: Ctx): Promise<{
       `SELECT d.device_id, d.account_id, d.user_id, u.email, d.label, d.last_seen_at, d.created_at
          FROM desktop_devices d
          JOIN users u ON u.id = d.user_id
-        WHERE d.revoked_at IS NULL
+        WHERE d.revoked_at IS NULL AND d.account_id NOT IN (SELECT account_id FROM test_seats)
         ORDER BY COALESCE(d.last_seen_at, d.created_at) DESC
         LIMIT 25`,
     ).all<AdminDeviceRow>(),
@@ -178,7 +185,7 @@ adminPageRoutes.get("/admin", async (c) => {
   if (!isAdminSession(c.env, session)) {
     return renderPage(c, ErrorPage({ ...pageProps(c), message: "error.forbidden" }), 403);
   }
-  const [{ summary, accounts, devices }, brain] = await Promise.all([loadD1Summary(c), loadBrainBundle(c)]);
+  const [{ summary, accounts, devices }, brain, testSeats] = await Promise.all([loadD1Summary(c), loadBrainBundle(c), listTestSeats(c)]);
   const okNotice = c.req.query("ok") ?? null;
   const errNotice = c.req.query("err") ?? null;
   return renderPage(
@@ -188,6 +195,7 @@ adminPageRoutes.get("/admin", async (c) => {
       d1: summary,
       accounts,
       devices,
+      testSeats,
       brainConfigured: brain.configured,
       brainError: brain.error,
       analytics: brain.analytics,

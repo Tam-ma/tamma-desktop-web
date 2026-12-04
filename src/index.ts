@@ -14,6 +14,7 @@ import { deviceRoutes } from "./routes/device";
 import { oidcEventRoutes } from "./routes/oidc-events";
 import { oidcDesktopRoutes } from "./routes/oidc-desktop";
 import { pageRoutes } from "./routes/pages";
+import { testSeatAdminRoutes, testSeatDeviceRoutes } from "./routes/test-seats";
 import { pickLocale } from "./views/i18n";
 import { ErrorPage } from "./views/pages";
 import { pageProps, renderPage } from "./views/render";
@@ -71,7 +72,8 @@ export function createApp(overrides: Partial<Deps> = {}) {
     await next();
     c.header("Content-Security-Policy", contentSecurityPolicy(c.env));
     c.header("X-Content-Type-Options", "nosniff");
-    c.header("Referrer-Policy", "strict-origin-when-cross-origin");
+    // A route may ask for a stricter policy (the enrollment-code page asks for `no-referrer`).
+    if (!c.res.headers.has("Referrer-Policy")) c.header("Referrer-Policy", "strict-origin-when-cross-origin");
     c.header("X-Frame-Options", "DENY");
     c.header("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
     c.header("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
@@ -86,7 +88,9 @@ export function createApp(overrides: Partial<Deps> = {}) {
   app.route("/api/v1", oidcDesktopRoutes);
   app.route("/api/v1", actionLevelApiRoutes);
   app.route("/api/v1/billing", billingRoutes);
+  app.route("/api/v1/admin/test-seats", testSeatAdminRoutes);
   app.route("/api/v1/admin", adminApiRoutes);
+  app.route("/api/v1/test-seats", testSeatDeviceRoutes);
   app.route("/", adminPageRoutes);
   app.route("/", actionLevelPageRoutes);
   app.route("/", pageRoutes);
@@ -116,6 +120,7 @@ export async function cleanupExpired(env: Env, now = Date.now()): Promise<void> 
     env.DB.prepare("DELETE FROM device_auth_requests WHERE expires_at <= ?").bind(now - day),
     env.DB.prepare("DELETE FROM action_level_confirmations WHERE expires_at <= ?").bind(now - day),
     env.DB.prepare("DELETE FROM device_proof_jtis WHERE expires_at <= ?").bind(now),
+    env.DB.prepare("DELETE FROM test_seat_enrollment_codes WHERE expires_at <= ?").bind(now - day),
   ]);
 }
 
