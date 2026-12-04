@@ -35,7 +35,9 @@ meRoutes.get("/me", async (c) => {
     account: {
       id: s.accountId,
       seat_tier: s.seatTier,
-      tamma_ai_enabled: s.tammaAiEnabled && s.seatTier !== "free",
+      // Free seats are entitled to Tamma AI Lite (and beta lifts them to Pro);
+      // paid seats reflect the stored billing flag.
+      tamma_ai_enabled: s.seatTier === "free" ? true : s.tammaAiEnabled,
       subscription_status: s.subscriptionStatus,
       current_period_end: s.currentPeriodEnd,
     },

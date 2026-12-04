@@ -105,10 +105,13 @@ async function liveEntitlement(
     .bind(accountId)
     .first<{ seat_tier: string; tamma_ai_enabled: number }>();
   const seatTier: SeatTier = acct && isSeatTier(acct.seat_tier) ? acct.seat_tier : "free";
-  // Beta program: every signed-in account gets Tamma AI at no cost. The seat is
-  // minted as "pro" because the protocol never lets a "free" seat carry AI.
+  // Beta program: signed-in free accounts are lifted to "pro" so they stay on
+  // full Tamma Brain at no cost while the beta is active.
   if (isBetaOn(c.env) && seatTier === "free") return { seatTier: "pro", tammaAiEnabled: true };
-  return { seatTier, tammaAiEnabled: seatTier !== "free" && acct?.tamma_ai_enabled === 1 };
+  // Real free users receive Tamma AI Lite (`seat_tier: "free"`, `tamma_ai_enabled: true`).
+  // Full Tamma Brain still rejects `seat_tier === "free"` via `SeatClaims::has_tamma_ai`.
+  if (seatTier === "free") return { seatTier: "free", tammaAiEnabled: true };
+  return { seatTier, tammaAiEnabled: acct?.tamma_ai_enabled === 1 };
 }
 
 /** The seat is a revoked test seat: nothing may be minted for it. */

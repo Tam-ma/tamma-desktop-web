@@ -129,13 +129,22 @@ describe("website & portal pages", () => {
     let html = await (await h.request("/account", { jar })).text();
     expect(html).toContain("me@example.com");
     expect(html).toContain('data-tier="free"');
+    expect(html).toContain("Lite (included)");
+    expect(html).not.toContain("Not included");
     expect(html).toContain('href="/pricing"');
     expect(html).toContain("No devices connected yet");
     h.db.raw.prepare("UPDATE accounts SET seat_tier = 'pro', tamma_ai_enabled = 1, stripe_customer_id = 'cus_1' WHERE id = ?").run(accountId);
     html = await (await h.request("/account?lang=ar", { jar })).text();
     expect(html).toContain('dir="rtl"');
     expect(html).toContain("Tamma AI Pro");
+    expect(html).toContain("مفعّل");
     expect(html).toContain('action="/api/v1/billing/portal"');
+
+    // Beta program copy still shows for free accounts while BETA_PROGRAM=on.
+    const betaH = await createHarness({ BETA_PROGRAM: "on" });
+    const betaUser = await betaH.login("beta-page@example.com");
+    const betaHtml = await (await betaH.request("/account", { jar: betaUser.jar })).text();
+    expect(betaHtml).toContain("Included free during the beta");
   });
 
   it("sets security headers and returns JSON 404s under /api", async () => {

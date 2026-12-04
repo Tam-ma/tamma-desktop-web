@@ -79,7 +79,7 @@ sig     Ed25519(ASCII(b64url(header) "." b64url(payload)))
 
 - A test seat's token also has `"test_seat":true`. Customers' tokens never have the field ([TEST-SEATS.md](TEST-SEATS.md)).
 - `sub` is the seat (user) id and `tid` is the tenant (account) id. Both satisfy `is_valid_id`.
-- `tamma_ai_enabled` is never `true` on the `free` tier, which matches `SeatClaims::has_tamma_ai`.
+- Free seats mint `seat_tier: "free"` with `tamma_ai_enabled: true` for Tamma AI Lite; full Tamma Brain still rejects `seat_tier: "free"` via `SeatClaims::has_tamma_ai`.
 - `expires_at_ms == exp * 1000`. The lifetime comes from `SEAT_JWT_TTL_SECONDS` (default 900).
 - Public keys: `GET /.well-known/tamma-seat-keys.json` →
   `{ "issuer", "audience", "active_kid", "keys": [{ "kid", "alg": "EdDSA", "public_key_b64url" }], "tamma_brain_seat_pubkeys" }`.

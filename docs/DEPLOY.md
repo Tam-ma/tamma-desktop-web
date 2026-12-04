@@ -233,7 +233,7 @@ for a seat must hold the key that was approved in the browser.
 
 Entitlement rules:
 - `active`, `trialing` and `past_due` keep the paid tier.
-- `canceled`, `unpaid` and `incomplete*` drop the account to `free` with `tamma_ai_enabled = 0`.
+- `canceled`, `unpaid` and `incomplete*` drop the account to `free` with `tamma_ai_enabled = 0` in D1 (ending paid full Tamma Brain access; free seats still mint `seat_tier: "free"` with `tamma_ai_enabled: true` on JWTs for Tamma AI Lite).
 - `invoice.payment_failed` marks the account `past_due` while Stripe is still
   retrying. It downgrades when `next_payment_attempt` is null (final failure).
 
