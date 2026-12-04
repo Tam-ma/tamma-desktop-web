@@ -11,6 +11,7 @@ import { authRoutes } from "./routes/auth";
 import { billingRoutes } from "./routes/billing";
 import { deviceRoutes } from "./routes/device";
 import { pageRoutes } from "./routes/pages";
+import { testSeatAdminRoutes, testSeatDeviceRoutes } from "./routes/test-seats";
 import { pickLocale } from "./views/i18n";
 import { ErrorPage } from "./views/pages";
 import { pageProps, renderPage } from "./views/render";
@@ -66,7 +67,9 @@ export function createApp(overrides: Partial<Deps> = {}) {
   app.route("/api/v1", deviceRoutes);
   app.route("/api/v1", actionLevelApiRoutes);
   app.route("/api/v1/billing", billingRoutes);
+  app.route("/api/v1/admin/test-seats", testSeatAdminRoutes);
   app.route("/api/v1/admin", adminApiRoutes);
+  app.route("/api/v1/test-seats", testSeatDeviceRoutes);
   app.route("/", adminPageRoutes);
   app.route("/", actionLevelPageRoutes);
   app.route("/", pageRoutes);
@@ -96,6 +99,7 @@ export async function cleanupExpired(env: Env, now = Date.now()): Promise<void> 
     env.DB.prepare("DELETE FROM device_auth_requests WHERE expires_at <= ?").bind(now - day),
     env.DB.prepare("DELETE FROM action_level_confirmations WHERE expires_at <= ?").bind(now - day),
     env.DB.prepare("DELETE FROM device_proof_jtis WHERE expires_at <= ?").bind(now),
+    env.DB.prepare("DELETE FROM test_seat_enrollment_codes WHERE expires_at <= ?").bind(now - day),
   ]);
 }
 

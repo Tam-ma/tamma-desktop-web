@@ -17,6 +17,7 @@ server-rendered Hono JSX with ~40 lines of optional client JS.
 - **RFC 8628 device flow:** links Tamma Desktop to an account, binding each device to its key with `cnf.jkt` → [docs/WIRE-CONTRACT.md](docs/WIRE-CONTRACT.md).
 - **Seat JWT issuer:** Ed25519 tokens whose format is pinned to `tamma-brain-core/src/auth.rs`. Public keys at `/.well-known/tamma-seat-keys.json`.
 - **Refresh tokens:** rotating, bound to the device, with replay detection that revokes the device. Revocations are pushed to tamma-brain.
+- **Test seats:** benchmark seats the platform owner makes, with no sign-in method behind them, a one-time enrollment code bound to one device key, and one-click revocation → [docs/TEST-SEATS.md](docs/TEST-SEATS.md).
 - **Stripe billing:** Checkout, Billing Portal, and verified, idempotent webhooks that update the account's tier and `tamma_ai_enabled` live.
 - **Pages:** `/`, `/pricing`, `/login`, `/device`, `/account` in the Quiet Studio design, with light/dark themes and English/Arabic (RTL). Every page works without JavaScript.
 

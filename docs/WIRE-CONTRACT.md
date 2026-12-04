@@ -59,6 +59,12 @@ Request: `{ "refresh_token", "device_id", "key_thumbprint" }`
 ### `POST /api/v1/token/revoke`
 Request: `{ "refresh_token", "device_id", "key_thumbprint" }` → `200 { "revoked": true | false }`.
 
+## Test seats
+
+Owner-made benchmark seats sign in with `POST /api/v1/test-seats/enroll`
+instead of the device flow, and their refreshes need a key proof. See
+[TEST-SEATS.md](TEST-SEATS.md).
+
 ## Seat JWT
 
 Compact JWS, verified by `tamma-brain-core::auth::SeatVerifier`:
@@ -71,6 +77,7 @@ payload {"iss":"tamma-desktop-id","aud":"tamma-brain","sub":"<user id>","tid":"<
 sig     Ed25519(ASCII(b64url(header) "." b64url(payload)))
 ```
 
+- A test seat's token also has `"test_seat":true`. Customers' tokens never have the field ([TEST-SEATS.md](TEST-SEATS.md)).
 - `sub` is the seat (user) id and `tid` is the tenant (account) id. Both satisfy `is_valid_id`.
 - `tamma_ai_enabled` is never `true` on the `free` tier, which matches `SeatClaims::has_tamma_ai`.
 - `expires_at_ms == exp * 1000`. The lifetime comes from `SEAT_JWT_TTL_SECONDS` (default 900).

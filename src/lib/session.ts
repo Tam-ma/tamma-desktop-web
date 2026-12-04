@@ -10,6 +10,7 @@ import { origin } from "../context";
 import { isSeatTier } from "../env";
 import { b64urlEncode, ctEqual, hmacSha256, randomToken } from "./crypto";
 import type { Fields } from "./http";
+import { isTestSeatUser } from "./test-seats";
 
 export const SESSION_COOKIE = "__Host-tdw_session";
 export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -37,6 +38,8 @@ export function secureCookieOptions(maxAgeSeconds: number) {
  * `auth_time`).
  */
 export async function createSession(c: Ctx, userId: string, accountId: string, freshAuthAt: number | null = null): Promise<void> {
+  // A test seat has no sign-in method: it can never hold a browser session.
+  if (await isTestSeatUser(c.env.DB, userId)) throw new Error("test seats cannot sign in");
   const now = c.var.deps.now();
   const token = randomToken(32);
   const idHash = await hashSessionToken(c, token);
@@ -77,7 +80,8 @@ export async function loadSession(c: Ctx): Promise<SessionUser | null> {
        FROM sessions s
        JOIN users u ON u.id = s.user_id
        JOIN accounts a ON a.id = s.account_id
-      WHERE s.id_hash = ? AND s.expires_at > ?`,
+      WHERE s.id_hash = ? AND s.expires_at > ?
+        AND NOT EXISTS (SELECT 1 FROM test_seats t WHERE t.user_id = s.user_id OR t.account_id = s.account_id)`,
   )
     .bind(idHash, c.var.deps.now())
     .first<SessionRow>();

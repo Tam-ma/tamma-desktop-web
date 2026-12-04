@@ -160,6 +160,7 @@ production.
 ## Action levels
 
 - Migration `0003_action_levels.sql` adds the per-account action-levels document, its audit events, the Desktop confirmation requests and the used device-proof ids. Migration `0004_session_fresh_auth.sql` adds a nullable `sessions.fresh_auth_at` (when the person last proved they are present; used for fresh sign-in). The deploy workflow applies both before the Worker is deployed. They only add tables and a nullable column, so the Worker before this change keeps working against the migrated database. Existing sessions start as not fresh.
+- Migration `0005_test_seats.sql` adds the test-seat tables (`test_seats`, `test_seat_enrollment_codes`, `test_seat_events`). It changes no existing table, so the Worker before it keeps working. Deploy tamma-brain first, so it knows the `test_seat` claim before the first test seat token exists. See [TEST-SEATS.md](TEST-SEATS.md).
 - Fresh sign-in with Google fetches Google's signing keys from `https://www.googleapis.com/oauth2/v3/certs` on each Google sign-in.
 - No new secrets or settings. The contract for Tamma Desktop is [ACTION-LEVELS.md](ACTION-LEVELS.md).
 - When the action matrix changes, regenerate `src/lib/action-matrix.gen.ts` with `scripts/gen-action-matrix.py` (see ACTION-LEVELS.md) and deploy.

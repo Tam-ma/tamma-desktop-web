@@ -511,6 +511,17 @@ export interface AdminAccountRow {
   created_at: number;
 }
 
+export interface AdminTestSeatRow {
+  account_id: string;
+  seat_id: string;
+  label: string;
+  plan: "free" | "paid";
+  created_at: number;
+  revoked_at: number | null;
+  active_devices: number;
+  last_seen_at: number | null;
+}
+
 export interface AdminDeviceRow {
   device_id: string;
   account_id: string;
@@ -544,6 +555,7 @@ export function AdminPage(
     d1: D1AdminSummary;
     accounts: AdminAccountRow[];
     devices: AdminDeviceRow[];
+    testSeats: AdminTestSeatRow[];
     brainConfigured: boolean;
     brainError: BrainErrorReason | null;
     analytics: BrainAnalyticsSnapshot | null;
@@ -685,6 +697,8 @@ export function AdminPage(
               <dd>{a.totals.audit_written}</dd>
               <dt>{tr("admin.metric.auditDropped")}</dt>
               <dd>{a.totals.audit_dropped}</dd>
+              <dt>{tr("admin.metric.testSeatRuns")}</dt>
+              <dd>{a.totals.test_seat_runs_started ?? "—"}</dd>
             </dl>
           </section>
 
@@ -964,6 +978,122 @@ export function AdminPage(
             </table>
           </div>
         )}
+      </section>
+      <section class="panel" id="test-seats">
+        <h2>{tr("admin.section.testSeats")}</h2>
+        <p class="muted-text">{tr("admin.testSeats.lead")}</p>
+        {props.testSeats.length === 0 ? (
+          <p class="muted-text">{tr("admin.testSeats.none")}</p>
+        ) : (
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>{tr("admin.testSeats.label")}</th>
+                  <th>{tr("admin.testSeats.plan")}</th>
+                  <th class="num">{tr("admin.testSeats.devices")}</th>
+                  <th>{tr("admin.col.lastSeen")}</th>
+                  <th>{tr("admin.col.actions")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {props.testSeats.map((ts) => (
+                  <tr>
+                    <td>
+                      <span class="pill warn">{tr("admin.testSeats.badge")}</span> <strong>{ts.label}</strong>
+                      <div>
+                        <code dir="ltr">{ts.account_id}</code>
+                      </div>
+                    </td>
+                    <td>
+                      {ts.revoked_at !== null ? (
+                        <span class="pill danger">{tr("admin.testSeats.revoked")}</span>
+                      ) : (
+                        <span class="pill">{ts.plan === "paid" ? tr("admin.testSeats.planPaid") : tr("admin.testSeats.planFree")}</span>
+                      )}
+                    </td>
+                    <td class="num">{ts.active_devices}</td>
+                    <td>{fmtDate(props.locale, ts.last_seen_at)}</td>
+                    <td>
+                      {ts.revoked_at === null ? (
+                        <div class="action-group">
+                          <form method="post" action={`/api/v1/admin/test-seats/${encodeURIComponent(ts.account_id)}/enrollment-code`}>
+                            <input type="hidden" name="csrf_token" value={s.csrfToken} />
+                            <button class="btn primary small" type="submit">
+                              {tr("admin.testSeats.code")}
+                            </button>
+                          </form>
+                          <form method="post" action={`/api/v1/admin/test-seats/${encodeURIComponent(ts.account_id)}/plan`}>
+                            <input type="hidden" name="csrf_token" value={s.csrfToken} />
+                            <input type="hidden" name="plan" value={ts.plan === "paid" ? "free" : "paid"} />
+                            <button class="btn small" type="submit">
+                              {tr("admin.testSeats.setPlan")}: {ts.plan === "paid" ? tr("admin.testSeats.planFree") : tr("admin.testSeats.planPaid")}
+                            </button>
+                          </form>
+                          <form method="post" action={`/api/v1/admin/test-seats/${encodeURIComponent(ts.account_id)}/revoke`} data-confirm>
+                            <input type="hidden" name="csrf_token" value={s.csrfToken} />
+                            <button class="btn danger small" type="submit">
+                              {tr("admin.testSeats.revoke")}
+                            </button>
+                          </form>
+                        </div>
+                      ) : null}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <details class="admin-details">
+          <summary>{tr("admin.testSeats.create")}</summary>
+          <form method="post" action="/api/v1/admin/test-seats">
+            <input type="hidden" name="csrf_token" value={s.csrfToken} />
+            <div class="form-grid">
+              <div class="field">
+                <label for="test_seat_label">{tr("admin.testSeats.label")}</label>
+                <input id="test_seat_label" name="label" type="text" required maxlength={64} placeholder="bench setup 2" />
+              </div>
+              <div class="field">
+                <label for="test_seat_plan">{tr("admin.testSeats.plan")}</label>
+                <select id="test_seat_plan" name="plan" required>
+                  <option value="paid">{tr("admin.testSeats.planPaid")}</option>
+                  <option value="free">{tr("admin.testSeats.planFree")}</option>
+                </select>
+              </div>
+            </div>
+            <div class="row">
+              <button class="btn primary small" type="submit">
+                {tr("admin.testSeats.create")}
+              </button>
+            </div>
+          </form>
+        </details>
+      </section>
+    </Layout>
+  );
+}
+
+export function TestSeatCodePage(props: PageProps & { label: string; code: string; expiresAtMs: number }) {
+  const tr = (k: MessageKey) => t(props.locale, k);
+  return (
+    <Layout {...props} title={tr("admin.testSeats.codeTitle")}>
+      <section class="panel narrow">
+        <h1>{tr("admin.testSeats.codeTitle")}</h1>
+        <p>
+          <span class="pill warn">{tr("admin.testSeats.badge")}</span> <strong>{props.label}</strong>
+        </p>
+        <p class="muted-text">
+          {tr("admin.testSeats.codeLead")} <time dir="ltr">{new Date(props.expiresAtMs).toISOString()}</time>
+        </p>
+        <p>
+          <input type="text" readonly value={props.code} dir="ltr" aria-label={tr("admin.testSeats.code")} autocomplete="off" spellcheck={false} />
+        </p>
+        <p>
+          <a class="btn small" href="/admin#test-seats">
+            {tr("admin.testSeats.codeBack")}
+          </a>
+        </p>
       </section>
     </Layout>
   );

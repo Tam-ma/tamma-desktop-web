@@ -28,6 +28,8 @@ import {
   USER_CODE_ALPHABET,
 } from "../lib/validate";
 import { isBetaOn } from "../lib/beta";
+import { verifyKeyProof } from "../lib/device-auth";
+import { planEntitlement, testSeatOfAccount, TEST_SEAT_REFRESH_MIN_INTERVAL_MS, type TestSeatRow } from "../lib/test-seats";
 
 export const DEVICE_CODE_TTL_SECONDS = 600;
 export const POLL_INTERVAL_SECONDS = 5;
@@ -48,7 +50,7 @@ interface DeviceAuthRow {
   expires_at: number;
 }
 
-interface DesktopDeviceRow {
+export interface DesktopDeviceRow {
   id: string;
   user_id: string;
   account_id: string;
@@ -58,6 +60,7 @@ interface DesktopDeviceRow {
   refresh_token_hash: string | null;
   refresh_expires_at: number | null;
   revoked_at: number | null;
+  last_seen_at?: number | null;
 }
 
 function generateUserCode(): string {
@@ -76,7 +79,7 @@ function generateUserCode(): string {
 // Format: "<family_id>.<secret>" — the family id locates the device row so a
 // replayed (already-rotated) token can be detected and the family revoked.
 
-function newRefreshToken(familyId: string): string {
+export function newRefreshToken(familyId: string): string {
   return `${familyId}.${randomToken(32)}`;
 }
 
@@ -90,7 +93,13 @@ function parseRefreshToken(token: unknown): { familyId: string } | null {
   return { familyId };
 }
 
-async function liveEntitlement(c: Ctx, accountId: string): Promise<{ seatTier: SeatTier; tammaAiEnabled: boolean }> {
+async function liveEntitlement(
+  c: Ctx,
+  accountId: string,
+  testSeat: TestSeatRow | null,
+): Promise<{ seatTier: SeatTier; tammaAiEnabled: boolean }> {
+  // A test seat's plan is set by the owner only: never Stripe, never the beta program.
+  if (testSeat) return planEntitlement(testSeat.plan);
   const acct = await c.env.DB.prepare("SELECT seat_tier, tamma_ai_enabled FROM accounts WHERE id = ?")
     .bind(accountId)
     .first<{ seat_tier: string; tamma_ai_enabled: number }>();
@@ -101,9 +110,14 @@ async function liveEntitlement(c: Ctx, accountId: string): Promise<{ seatTier: S
   return { seatTier, tammaAiEnabled: seatTier !== "free" && acct?.tamma_ai_enabled === 1 };
 }
 
-async function mint(c: Ctx, seat: { userId: string; accountId: string; keyThumbprint: string }) {
+/** The seat is a revoked test seat: nothing may be minted for it. */
+export class TestSeatRevokedError extends Error {}
+
+export async function mint(c: Ctx, seat: { userId: string; accountId: string; keyThumbprint: string }) {
   const ring = await getKeyring(c.env.SEAT_SIGNING_KEYS_JSON);
-  const ent = await liveEntitlement(c, seat.accountId);
+  const testSeat = await testSeatOfAccount(c.env.DB, seat.accountId);
+  if (testSeat && (testSeat.revoked_at !== null || testSeat.user_id !== seat.userId)) throw new TestSeatRevokedError();
+  const ent = await liveEntitlement(c, seat.accountId, testSeat);
   const { jwt, claims } = await mintSeatJwt(ring, {
     issuer: c.env.SEAT_ISSUER || DEFAULT_ISSUER,
     seatId: seat.userId,
@@ -113,6 +127,7 @@ async function mint(c: Ctx, seat: { userId: string; accountId: string; keyThumbp
     keyThumbprint: seat.keyThumbprint,
     nowMs: c.var.deps.now(),
     ttlSeconds: ttlFromEnv(c.env.SEAT_JWT_TTL_SECONDS),
+    testSeat: testSeat !== null,
   });
   return {
     seat_jwt: jwt,
@@ -122,7 +137,7 @@ async function mint(c: Ctx, seat: { userId: string; accountId: string; keyThumbp
   };
 }
 
-function signingUnavailable(c: Ctx, e: unknown) {
+export function signingUnavailable(c: Ctx, e: unknown) {
   if (e instanceof SeatKeyConfigError) {
     console.error("seat signing keys misconfigured");
     return apiError(c, 503, "issuer_unavailable");
@@ -313,7 +328,13 @@ deviceRoutes.post("/device/poll", async (c) => {
       .run();
   }
 
-  const minted = await mint(c, { userId, accountId, keyThumbprint: row.key_thumbprint });
+  let minted;
+  try {
+    minted = await mint(c, { userId, accountId, keyThumbprint: row.key_thumbprint });
+  } catch (e) {
+    if (e instanceof TestSeatRevokedError) return c.json({ status: "denied" });
+    throw e;
+  }
   return c.json({
     status: "approved",
     ...minted,
@@ -341,6 +362,19 @@ deviceRoutes.post("/token/refresh", async (c) => {
   const keyOk = ctEqual(device.key_thumbprint, body.key_thumbprint);
   if (!deviceOk || !keyOk || device.revoked_at !== null) return apiError(c, 401, "invalid_grant");
 
+  // A test seat's device must also prove it holds its key, and may refresh
+  // only every few seconds. Both checks run before the value is used up.
+  const testSeat = await testSeatOfAccount(c.env.DB, device.account_id);
+  if (testSeat) {
+    if (testSeat.revoked_at !== null) return apiError(c, 401, "invalid_grant");
+    const proof = await verifyKeyProof(c, { keyThumbprint: device.key_thumbprint, deviceId: device.device_id, boundSecret: presented });
+    if (!proof.ok) return apiError(c, 401, proof.error);
+    if (device.last_seen_at != null && now - device.last_seen_at < TEST_SEAT_REFRESH_MIN_INTERVAL_MS && now >= device.last_seen_at) {
+      c.header("Retry-After", String(Math.ceil((TEST_SEAT_REFRESH_MIN_INTERVAL_MS - (now - device.last_seen_at)) / 1000)));
+      return apiError(c, 429, "slow_down");
+    }
+  }
+
   try {
     await getKeyring(c.env.SEAT_SIGNING_KEYS_JSON);
   } catch (e) {
@@ -367,7 +401,13 @@ deviceRoutes.post("/token/refresh", async (c) => {
     return apiError(c, 401, "invalid_grant");
   }
 
-  const minted = await mint(c, { userId: rotated.user_id, accountId: rotated.account_id, keyThumbprint: device.key_thumbprint });
+  let minted;
+  try {
+    minted = await mint(c, { userId: rotated.user_id, accountId: rotated.account_id, keyThumbprint: device.key_thumbprint });
+  } catch (e) {
+    if (e instanceof TestSeatRevokedError) return apiError(c, 401, "invalid_grant");
+    throw e;
+  }
   return c.json({ ...minted, refresh_token: nextToken });
 });
 
