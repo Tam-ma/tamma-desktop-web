@@ -291,4 +291,68 @@ describe("beta program and free-seat Lite entitlement", () => {
       tamma_ai_enabled: false,
     });
   });
+
+  it("fails closed with 401 invalid_grant on refresh when the account row is missing or has an invalid tier", async () => {
+    // 1. Account deleted between refresh rotation and mint() (e.g., racing erasure).
+    const { h, jkt, userId, body } = await approveFreeAccount({ BETA_PROGRAM: "" });
+    const db = h.db;
+    const origPrepare = db.prepare.bind(db);
+    db.prepare = (sql: string) => {
+      const st = origPrepare(sql);
+      if (!sql.includes("UPDATE desktop_devices SET refresh_token_hash")) return st;
+      return {
+        bind: (...a: unknown[]) => {
+          const b = st.bind(...a);
+          return {
+            ...b,
+            bind: b.bind.bind(b),
+            first: async () => {
+              const rotated = await b.first();
+              // Simulate concurrent erasure deleting the user/account right after rotation.
+              db.raw.prepare("DELETE FROM users WHERE id = ?").run(userId);
+              return rotated;
+            },
+            run: b.run.bind(b),
+            all: b.all.bind(b),
+          } as typeof b;
+        },
+      } as typeof st;
+    };
+    const rDeleted = await h.postJson("/api/v1/token/refresh", {
+      refresh_token: body.refresh_token,
+      device_id: deviceId,
+      key_thumbprint: jkt,
+    });
+    db.prepare = origPrepare;
+    expect(rDeleted.status).toBe(401);
+    expect(await rDeleted.json()).toEqual({ error: "invalid_grant" });
+
+    // 2. Account row has an unrecognized seat_tier value.
+    const second = await approveFreeAccount({ BETA_PROGRAM: "on" });
+    const origPrepare2 = second.h.db.prepare.bind(second.h.db);
+    second.h.db.prepare = (sql: string) => {
+      const st = origPrepare2(sql);
+      if (!sql.includes("SELECT seat_tier, tamma_ai_enabled FROM accounts")) return st;
+      return {
+        bind: (...a: unknown[]) => {
+          const b = st.bind(...a);
+          return {
+            ...b,
+            bind: b.bind.bind(b),
+            first: async () => ({ seat_tier: "unknown_tier", tamma_ai_enabled: 1 }),
+            run: b.run.bind(b),
+            all: b.all.bind(b),
+          } as typeof b;
+        },
+      } as typeof st;
+    };
+    const rBadTier = await second.h.postJson("/api/v1/token/refresh", {
+      refresh_token: second.body.refresh_token,
+      device_id: deviceId,
+      key_thumbprint: second.jkt,
+    });
+    second.h.db.prepare = origPrepare2;
+    expect(rBadTier.status).toBe(401);
+    expect(await rBadTier.json()).toEqual({ error: "invalid_grant" });
+  });
 });

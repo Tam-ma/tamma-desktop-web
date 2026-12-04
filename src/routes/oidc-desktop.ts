@@ -102,6 +102,7 @@ oidcDesktopRoutes.post("/device/oidc/exchange", async (c) => {
     consume: async () => true,
   });
   if (enrolled.kind === "consumed") return apiError(c, 401, "token_used");
+  if (enrolled.kind === "invalid_grant") return apiError(c, 401, "invalid_grant");
   if (enrolled.kind === "unavailable") return enrolled.response;
   if (enrolled.kind === "denied") return c.json({ status: "denied", reason: enrolled.reason });
   return c.json({ status: "approved", ...enrolled.body });

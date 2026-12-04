@@ -189,6 +189,9 @@ describe("Brainalytics admin console", () => {
     expect(res.headers.get("cache-control")).toBe("no-store");
     const html = await res.text();
     expect(html).toContain("Brainalytics Admin");
+    expect(html).toContain("Paid Tamma AI");
+    expect(html).toContain("Tamma AI Lite");
+    expect(html).toContain("Enabled");
     expect(html).toContain("elsa_cells");
     expect(html).toContain("1d 1h");
     expect(html).toContain("/v1/workflows/start");
@@ -205,6 +208,8 @@ describe("Brainalytics admin console", () => {
     const arHtml = await ar.text();
     expect(arHtml).toContain('lang="ar" dir="rtl"');
     expect(arHtml).toContain("لوحة إدارة Brainalytics");
+    expect(arHtml).toContain("Tamma AI المدفوع");
+    expect(arHtml).toContain("Tamma AI Lite");
 
     // JSON analytics endpoint returns structured D1 + Brain data.
     const api = await h.request("/api/v1/admin/analytics", { jar });

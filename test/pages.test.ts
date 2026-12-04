@@ -48,6 +48,7 @@ describe("website & portal pages", () => {
     const off = await createHarness({ STRIPE_SECRET_KEY: "", STRIPE_PRICE_PRO: "" });
     const offHtml = await (await off.request("/pricing")).text();
     expect(offHtml).toContain("Coming soon");
+    expect(offHtml).toContain("Tamma AI Lite");
     expect(offHtml).not.toContain("Sign in to upgrade");
     expect(offHtml).not.toContain("/api/v1/billing/checkout");
 

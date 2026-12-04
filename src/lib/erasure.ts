@@ -132,6 +132,7 @@ export async function buildAccountExport(c: Ctx, s: ErasureSubject): Promise<Acc
     account: {
       id: s.accountId,
       seat_tier: account?.seat_tier ?? s.seatTier,
+      // Stored D1 billing flag (`accounts.tamma_ai_enabled`), separate from effective Lite/beta JWT claims.
       tamma_ai_enabled: (account?.tamma_ai_enabled ?? 0) === 1,
       stripe_customer_id: account?.stripe_customer_id ?? null,
       stripe_subscription_id: account?.stripe_subscription_id ?? null,

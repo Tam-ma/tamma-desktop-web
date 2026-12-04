@@ -72,9 +72,20 @@ describe("GitHub OAuth (PKCE)", () => {
     expect(h.db.get<{ seat_tier: string }>("SELECT seat_tier FROM accounts WHERE owner_user_id = ?", user.id)!.seat_tier).toBe("free");
     // Raw session token never stored.
     expect(h.db.get("SELECT 1 FROM sessions WHERE id_hash = ?", jar.get(SESSION_COOKIE)!)).toBeUndefined();
-    const me = (await (await h.request("/api/v1/me", { jar })).json()) as { user: { email: string }; account: { seat_tier: string; tamma_ai_enabled: boolean } };
+    const me = (await (await h.request("/api/v1/me", { jar })).json()) as {
+      user: { email: string };
+      account: { seat_tier: string; effective_seat_tier: string; tamma_ai_enabled: boolean };
+    };
     expect(me.user.email).toBe("octo@example.com");
-    expect(me.account).toMatchObject({ seat_tier: "free", tamma_ai_enabled: true });
+    expect(me.account).toMatchObject({ seat_tier: "free", effective_seat_tier: "free", tamma_ai_enabled: true });
+
+    // With BETA_PROGRAM=on, /api/v1/me distinguishes stored billing tier ("free") from effective tier ("pro").
+    const betaH = await createHarness({ BETA_PROGRAM: "on" });
+    const betaLogin = await betaH.login("beta-me@example.com");
+    const betaMe = (await (await betaH.request("/api/v1/me", { jar: betaLogin.jar })).json()) as {
+      account: { seat_tier: string; effective_seat_tier: string; tamma_ai_enabled: boolean };
+    };
+    expect(betaMe.account).toMatchObject({ seat_tier: "free", effective_seat_tier: "pro", tamma_ai_enabled: true });
     // State is single use.
     const replay = await h.request(`/auth/github/callback?code=abc&state=${state}`, { headers: { cookie: `${OAUTH_STATE_COOKIE}=${state}` } });
     expect(replay.status).toBe(400);

@@ -35,7 +35,15 @@ import {
 import { isKeyThumbprint, isValidId, sanitizeLabel } from "../lib/validate";
 import { TestSeatCodePage } from "../views/pages";
 import { pageProps, renderPage } from "../views/render";
-import { mint, newRefreshToken, REFRESH_TTL_MS, signingUnavailable, TestSeatRevokedError, type DesktopDeviceRow } from "./device";
+import {
+  AccountNotFoundError,
+  mint,
+  newRefreshToken,
+  REFRESH_TTL_MS,
+  signingUnavailable,
+  TestSeatRevokedError,
+  type DesktopDeviceRow,
+} from "./device";
 
 // --- admin -------------------------------------------------------------------
 
@@ -252,8 +260,8 @@ testSeatDeviceRoutes.post("/enroll", async (c) => {
   try {
     minted = await mint(c, { userId: seat.user_id, accountId: seat.account_id, keyThumbprint });
   } catch (e) {
-    if (e instanceof TestSeatRevokedError) {
-      // Revoked between the write and the mint: leave nothing active.
+    if (e instanceof TestSeatRevokedError || e instanceof AccountNotFoundError) {
+      // Revoked or deleted between the write and the mint: leave nothing active.
       await c.env.DB.prepare(
         "UPDATE desktop_devices SET revoked_at = COALESCE(revoked_at, ?), refresh_token_hash = NULL WHERE account_id = ? AND device_id = ?",
       )

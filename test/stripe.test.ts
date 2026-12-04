@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
+import { getKeyring, verifySeatJwt } from "../src/lib/seat";
 import { signStripePayload, verifyStripeSignature } from "../src/lib/stripe";
-import { createHarness, json, type Harness } from "./helpers/harness";
+import { createHarness, deviceKeyThumbprint, json, type Harness } from "./helpers/harness";
 
 const SECRET = "whsec_test_dummy";
 
@@ -90,11 +91,62 @@ describe("Stripe webhook → account entitlement", () => {
     expect(h.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM stripe_events")!.n).toBe(1);
   });
 
-  it("subscription.deleted downgrades to free with tamma_ai_enabled = false", async () => {
-    await sendEvent(h, subEvent("evt_a", "customer.subscription.created", { id: "sub_1", customer: "cus_1", status: "active", metadata: { account_id: accountId }, items: { data: [{ price: { id: "price_pro" } }] } }));
-    expect(account(h, accountId)).toMatchObject({ seat_tier: "pro", tamma_ai_enabled: 1 });
-    await sendEvent(h, subEvent("evt_b", "customer.subscription.deleted", { id: "sub_1", customer: "cus_1", status: "canceled", metadata: {} }));
-    expect(account(h, accountId)).toMatchObject({ seat_tier: "free", tamma_ai_enabled: 0, subscription_status: "canceled", stripe_subscription_id: "sub_1" });
+  it("subscription.deleted downgrades D1 to free/0 and refreshes to Lite (beta off) or Pro (beta on)", async () => {
+    const enrollAndCancel = async (harness: Harness, email: string) => {
+      const login = await harness.login(email);
+      const jkt = await deviceKeyThumbprint();
+      const deviceId = "stripe-cancel-dev-1";
+      const started = (await (
+        await harness.postJson("/api/v1/device/start", { device_id: deviceId, key_thumbprint: jkt })
+      ).json()) as { device_code: string; user_code: string };
+      await harness.postJson("/api/v1/device/approve", { user_code: started.user_code }, { jar: login.jar, csrf: login.csrf });
+      await sendEvent(
+        harness,
+        subEvent("evt_a", "customer.subscription.created", {
+          id: "sub_1",
+          customer: "cus_1",
+          status: "active",
+          metadata: { account_id: login.accountId },
+          items: { data: [{ price: { id: "price_pro" } }] },
+        }),
+      );
+      expect(account(harness, login.accountId)).toMatchObject({ seat_tier: "pro", tamma_ai_enabled: 1 });
+      harness.clock.now += 5000;
+      const approved = (await (
+        await harness.postJson("/api/v1/device/poll", { device_code: started.device_code, device_id: deviceId, key_thumbprint: jkt })
+      ).json()) as { refresh_token: string };
+
+      await sendEvent(harness, subEvent("evt_b", "customer.subscription.deleted", { id: "sub_1", customer: "cus_1", status: "canceled", metadata: {} }));
+      expect(account(harness, login.accountId)).toMatchObject({
+        seat_tier: "free",
+        tamma_ai_enabled: 0,
+        subscription_status: "canceled",
+        stripe_subscription_id: "sub_1",
+      });
+
+      const refreshRes = await harness.postJson("/api/v1/token/refresh", {
+        refresh_token: approved.refresh_token,
+        device_id: deviceId,
+        key_thumbprint: jkt,
+      });
+      expect(refreshRes.status).toBe(200);
+      const refreshed = (await refreshRes.json()) as { seat_jwt: string; seat_tier: string; tamma_ai_enabled: boolean };
+      const ring = await getKeyring(harness.env.SEAT_SIGNING_KEYS_JSON);
+      const claims = await verifySeatJwt(refreshed.seat_jwt, ring.publicKeys, { issuer: "tamma-desktop-id", nowMs: harness.clock.now });
+      return { refreshed, claims };
+    };
+
+    // BETA_PROGRAM off: canceled account stores free/0 in D1 and refreshes to Tamma AI Lite (free + true).
+    const offH = await createHarness({ BETA_PROGRAM: "" });
+    const off = await enrollAndCancel(offH, "cancel-off@example.com");
+    expect(off.refreshed).toMatchObject({ seat_tier: "free", tamma_ai_enabled: true });
+    expect(off.claims).toMatchObject({ seat_tier: "free", tamma_ai_enabled: true });
+
+    // BETA_PROGRAM on: canceled account still stores free/0 in D1, and beta override lifts refreshed JWT to pro + true.
+    const onH = await createHarness({ BETA_PROGRAM: "on" });
+    const on = await enrollAndCancel(onH, "cancel-on@example.com");
+    expect(on.refreshed).toMatchObject({ seat_tier: "pro", tamma_ai_enabled: true });
+    expect(on.claims).toMatchObject({ seat_tier: "pro", tamma_ai_enabled: true });
   });
 
   it("ignores out-of-order events: a stale 'active' update cannot re-entitle after deletion", async () => {

@@ -104,18 +104,22 @@ async function liveEntitlement(
   const acct = await c.env.DB.prepare("SELECT seat_tier, tamma_ai_enabled FROM accounts WHERE id = ?")
     .bind(accountId)
     .first<{ seat_tier: string; tamma_ai_enabled: number }>();
-  const seatTier: SeatTier = acct && isSeatTier(acct.seat_tier) ? acct.seat_tier : "free";
+  if (!acct || !isSeatTier(acct.seat_tier)) throw new AccountNotFoundError();
+  const seatTier: SeatTier = acct.seat_tier;
   // Beta program: signed-in free accounts are lifted to "pro" so they stay on
   // full Tamma Brain at no cost while the beta is active.
   if (isBetaOn(c.env) && seatTier === "free") return { seatTier: "pro", tammaAiEnabled: true };
   // Real free users receive Tamma AI Lite (`seat_tier: "free"`, `tamma_ai_enabled: true`).
   // Full Tamma Brain still rejects `seat_tier === "free"` via `SeatClaims::has_tamma_ai`.
   if (seatTier === "free") return { seatTier: "free", tammaAiEnabled: true };
-  return { seatTier, tammaAiEnabled: acct?.tamma_ai_enabled === 1 };
+  return { seatTier, tammaAiEnabled: acct.tamma_ai_enabled === 1 };
 }
 
 /** The seat is a revoked test seat: nothing may be minted for it. */
 export class TestSeatRevokedError extends Error {}
+
+/** The account row is missing or has an invalid seat tier: nothing may be minted for it. */
+export class AccountNotFoundError extends Error {}
 
 export async function mint(c: Ctx, seat: { userId: string; accountId: string; keyThumbprint: string }) {
   const ring = await getKeyring(c.env.SEAT_SIGNING_KEYS_JSON);
@@ -304,6 +308,7 @@ deviceRoutes.post("/device/poll", async (c) => {
     },
   });
   if (enrolled.kind === "denied") return c.json({ status: "denied", reason: enrolled.reason });
+  if (enrolled.kind === "invalid_grant") return apiError(c, 401, "invalid_grant");
   if (enrolled.kind === "consumed") return c.json({ status: "expired" });
   if (enrolled.kind === "unavailable") return enrolled.response;
   return c.json({ status: "approved", ...enrolled.body });
@@ -312,6 +317,7 @@ deviceRoutes.post("/device/poll", async (c) => {
 export type EnrollResult =
   | { kind: "approved"; body: Record<string, unknown> }
   | { kind: "denied"; reason: "device_revoked" | "device_key_conflict" | "account_disabled" | "seat_revoked" }
+  | { kind: "invalid_grant" }
   /** The single-use grant was already used. */
   | { kind: "consumed" }
   | { kind: "unavailable"; response: Response };
@@ -389,6 +395,8 @@ export async function enrollDevice(
   } catch (e) {
     // A test seat revoked while this sign-in was in flight: nothing is issued.
     if (e instanceof TestSeatRevokedError) return { kind: "denied", reason: "seat_revoked" };
+    // Account deleted or invalid while this sign-in was in flight: fail closed.
+    if (e instanceof AccountNotFoundError) return { kind: "invalid_grant" };
     throw e;
   }
   return {
@@ -461,7 +469,7 @@ deviceRoutes.post("/token/refresh", async (c) => {
   try {
     minted = await mint(c, { userId: rotated.user_id, accountId: rotated.account_id, keyThumbprint: device.key_thumbprint });
   } catch (e) {
-    if (e instanceof TestSeatRevokedError) return apiError(c, 401, "invalid_grant");
+    if (e instanceof TestSeatRevokedError || e instanceof AccountNotFoundError) return apiError(c, 401, "invalid_grant");
     throw e;
   }
   return c.json({ ...minted, refresh_token: nextToken });

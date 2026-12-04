@@ -231,9 +231,10 @@ for a seat must hold the key that was approved in the browser.
    `invoice.payment_failed`.
 3. Turn on the Customer Portal (Billing → Customer portal).
 
-Entitlement rules:
-- `active`, `trialing` and `past_due` keep the paid tier.
-- `canceled`, `unpaid` and `incomplete*` drop the account to `free` with `tamma_ai_enabled = 0` in D1 (ending paid full Tamma Brain access; free seats still mint `seat_tier: "free"` with `tamma_ai_enabled: true` on JWTs for Tamma AI Lite).
+Entitlement rules (stored D1 billing columns vs. effective minted JWT claims):
+- `active`, `trialing` and `past_due` keep the paid tier in D1 (`accounts.seat_tier` = `pro` / `team`, `accounts.tamma_ai_enabled = 1`).
+- `canceled`, `unpaid` and `incomplete*` set the stored D1 billing columns to `accounts.seat_tier = 'free'` and `accounts.tamma_ai_enabled = 0`.
+- Effective minted JWT claims are resolved live on device sign-in and refresh: paid accounts use their stored `seat_tier` and `tamma_ai_enabled` flag; `free` accounts mint `seat_tier: "free"` with `tamma_ai_enabled: true` for Tamma AI Lite, or `seat_tier: "pro"` with `tamma_ai_enabled: true` while `BETA_PROGRAM=on` (including after subscription cancellation or non-payment); test seats always follow `test_seats.plan` (`free` → `free` + `true`, `paid` → `pro` + `true`).
 - `invoice.payment_failed` marks the account `past_due` while Stripe is still
   retrying. It downgrades when `next_payment_attempt` is null (final failure).
 

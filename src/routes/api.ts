@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { deleteCookie } from "hono/cookie";
 import type { AppEnv } from "../context";
+import { isBetaOn } from "../lib/beta";
 import { buildAccountExport, deleteAccount } from "../lib/erasure";
 import { apiError, isFormRequest, readFields, str } from "../lib/http";
 import { AUDIENCE, DEFAULT_ISSUER, getKeyring, SeatKeyConfigError } from "../lib/seat";
@@ -35,6 +36,7 @@ meRoutes.get("/me", async (c) => {
     account: {
       id: s.accountId,
       seat_tier: s.seatTier,
+      effective_seat_tier: isBetaOn(c.env) && s.seatTier === "free" ? "pro" : s.seatTier,
       // Free seats are entitled to Tamma AI Lite (and beta lifts them to Pro);
       // paid seats reflect the stored billing flag.
       tamma_ai_enabled: s.seatTier === "free" ? true : s.tammaAiEnabled,

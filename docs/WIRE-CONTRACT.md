@@ -53,7 +53,7 @@ Request: `{ "refresh_token", "device_id", "key_thumbprint" }`
 
 - **Rotation:** the old refresh token stops working as soon as it's used. Store the new one atomically.
 - **Replay detection:** presenting a token that was already rotated revokes the whole device and returns `401 { "error": "refresh_token_reused" }`. The device must re-run the device flow with a **new** `device_id`, because revoked ids are tombstoned, here and in tamma-brain.
-- The tier and AI flag are read **live** from the account on every refresh, so Stripe changes take effect at the next refresh.
+- Entitlement is resolved **live** on every refresh from the stored D1 billing columns (`accounts.seat_tier`, `accounts.tamma_ai_enabled`) into effective JWT claims, so Stripe changes take effect at the next refresh: paid accounts reflect their stored tier and AI flag; `free` accounts mint `seat_tier: "free"` with `tamma_ai_enabled: true` for Tamma AI Lite (or `seat_tier: "pro"` with `tamma_ai_enabled: true` while `BETA_PROGRAM=on`, including for canceled/unpaid accounts); test seats always follow `test_seats.plan`.
 - `401 { "error": "invalid_grant" }`: the token is unknown, expired (30-day sliding window) or revoked, or the device/key doesn't match.
 
 ### `POST /api/v1/token/revoke`
