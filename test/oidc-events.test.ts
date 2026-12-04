@@ -348,7 +348,7 @@ describe("access-token checks (review fixes)", () => {
     resetOidcVerifiers();
     issuer.discoveryOverrides = { pad: "x".repeat(70 * 1024) };
     expect(await code(discover(ISSUER, h.mock.fetch, h.clock.now))).toBe("discovery_unavailable");
-    const redirects = h.mock.calls.filter((c) => c.url.startsWith(ISSUER)).map((c) => c.init?.redirect);
+    const redirects = h.mock.calls.filter((c) => new URL(c.url).origin === ISSUER).map((c) => c.init?.redirect);
     expect(redirects.length).toBeGreaterThan(0);
     expect(new Set(redirects)).toEqual(new Set(["error"]));
   });
