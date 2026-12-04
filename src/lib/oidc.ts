@@ -27,7 +27,9 @@ const DEFAULT_DISPLAY_NAME = "your Tamma ID";
 /** A plain https origin plus optional path, no query, fragment, credentials or trailing slash. */
 export function normalizeIssuer(raw: string | undefined): string | null {
   if (!raw) return null;
-  const trimmed = raw.trim().replace(/\/+$/, "");
+  // Char loop rather than a regex: no ReDoS surface, like src/lib/validate.ts.
+  let trimmed = raw.trim();
+  while (trimmed.endsWith("/")) trimmed = trimmed.slice(0, -1);
   let u: URL;
   try {
     u = new URL(trimmed);
