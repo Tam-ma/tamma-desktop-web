@@ -2,8 +2,8 @@
  * Test seats: seats the platform owner makes for benchmarks, with no sign-in
  * method behind them. Contract: docs/TEST-SEATS.md.
  *
- * - Only a platform admin (`ADMIN_EMAILS`) can make, re-plan or revoke one,
- *   and issuing an enrollment code also needs a fresh sign-in.
+ * - Only a platform admin (`ADMIN_EMAILS`) can make, re-plan, issue enrollment
+ *   codes for, or revoke one.
  * - The seat signs in only with a one-time enrollment code (256 bits, 15
  *   minutes, single use, stored as SHA-256 only) presented together with a
  *   proof signed by the device key it binds.

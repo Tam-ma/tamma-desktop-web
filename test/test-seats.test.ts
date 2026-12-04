@@ -201,16 +201,22 @@ describe("test seats: making them", () => {
 });
 
 describe("test seats: enrollment codes", () => {
-  it("needs a fresh sign-in, is shown once and only its hash is stored", async () => {
+  it("works for a GitHub-only or non-fresh admin session, rejects non-admins and bad CSRF, is shown once and only its hash is stored", async () => {
     const t = await setup();
+    const other = await t.h.login("someone@example.com");
     const made = (await (await t.create("paid")).json()) as { account_id: string };
-    t.h.clock.now += FRESH_SIGN_IN_WINDOW_MS + 1;
-    const stale = await t.code(made.account_id);
-    expect(stale.status).toBe(403);
-    expect(await stale.json()).toEqual({ error: "fresh_sign_in_required" });
 
-    const fresh = await t.h.login(ADMIN);
-    const res = await t.h.postJson(`/api/v1/admin/test-seats/${made.account_id}/enrollment-code`, {}, { jar: fresh.jar, csrf: fresh.csrf });
+    // Unauthenticated, non-admin, and missing CSRF are still rejected.
+    expect((await t.h.postJson(`/api/v1/admin/test-seats/${made.account_id}/enrollment-code`, {})).status).toBe(401);
+    expect(
+      (await t.h.postJson(`/api/v1/admin/test-seats/${made.account_id}/enrollment-code`, {}, { jar: other.jar, csrf: other.csrf })).status,
+    ).toBe(403);
+    expect((await t.h.postJson(`/api/v1/admin/test-seats/${made.account_id}/enrollment-code`, {}, { jar: t.admin.jar })).status).toBe(403);
+
+    // A GitHub-only admin session (fresh_auth_at = NULL) can issue an enrollment code.
+    t.h.db.raw.prepare("UPDATE sessions SET fresh_auth_at = NULL WHERE user_id = ?").run(t.admin.userId);
+    t.h.clock.now += FRESH_SIGN_IN_WINDOW_MS + 1;
+    const res = await t.code(made.account_id);
     expect(res.status).toBe(200);
     expect(res.headers.get("cache-control")).toBe("no-store");
     expect(res.headers.get("referrer-policy")).toBe("no-referrer");
@@ -222,6 +228,11 @@ describe("test seats: enrollment codes", () => {
     expect(dump).toContain(await sha256B64url(enrollment_code));
     // Events: ids and closed codes only.
     expect(dump).not.toContain("@");
+
+    // Admin form POST also works for a GitHub-only admin (fresh_auth_at = NULL).
+    const formRes = await t.h.postForm(`/api/v1/admin/test-seats/${made.account_id}/enrollment-code`, { csrf_token: t.admin.csrf }, { jar: t.admin.jar });
+    expect(formRes.status).toBe(200);
+    expect(await formRes.text()).toMatch(/value="tse_[A-Za-z0-9_-]{43}"/);
   });
 
   it("the admin page shows the code once without putting it in a URL", async () => {
