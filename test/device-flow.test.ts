@@ -199,29 +199,160 @@ describe("RFC 8628 device flow + seat JWT + refresh rotation (end to end)", () =
   });
 });
 
-describe("beta program", () => {
+describe("beta program and free-seat Lite entitlement", () => {
   const deviceId = "desk-beta.01:a";
   async function approveFreeAccount(env: Record<string, string>) {
     const h = await createHarness(env);
     const jkt = await deviceKeyThumbprint();
     const s = (await (await h.postJson("/api/v1/device/start", { device_id: deviceId, key_thumbprint: jkt, label: "Beta Mac" })).json()) as StartRes;
-    const { jar, csrf } = await h.login("beta@example.com");
+    const { jar, csrf, userId, accountId } = await h.login("beta@example.com");
     await h.postJson("/api/v1/device/approve", { user_code: s.user_code }, { jar, csrf });
     h.clock.now += 5000;
     const res = await h.postJson("/api/v1/device/poll", { device_code: s.device_code, device_id: deviceId, key_thumbprint: jkt });
-    return (await res.json()) as { status: string; seat_tier: string; tamma_ai_enabled: boolean };
+    const body = (await res.json()) as {
+      status: string;
+      seat_jwt: string;
+      refresh_token: string;
+      seat_tier: string;
+      tamma_ai_enabled: boolean;
+    };
+    return { h, jkt, userId, accountId, body };
   }
 
-  it("gives a free signed-in account Tamma AI while the beta is on", async () => {
-    const body = await approveFreeAccount({ BETA_PROGRAM: "on" });
+  it("gives a free signed-in account Pro (full Tamma Brain) while the beta is on", async () => {
+    const { h, body } = await approveFreeAccount({ BETA_PROGRAM: "on" });
     expect(body.status).toBe("approved");
     expect(body.tamma_ai_enabled).toBe(true);
     expect(body.seat_tier).toBe("pro");
+    const ring = await getKeyring(h.env.SEAT_SIGNING_KEYS_JSON);
+    const claims = await verifySeatJwt(body.seat_jwt, ring.publicKeys, { issuer: "tamma-desktop-id", nowMs: h.clock.now });
+    expect(claims).toMatchObject({ seat_tier: "pro", tamma_ai_enabled: true });
+    expect(claims?.test_seat).toBeUndefined();
   });
 
-  it("keeps free accounts without Tamma AI when the beta is off", async () => {
-    const body = await approveFreeAccount({ BETA_PROGRAM: "" });
-    expect(body.tamma_ai_enabled).toBe(false);
+  it("gives a real free user Tamma AI Lite (seat_tier: free, tamma_ai_enabled: true) on sign-in and refresh when beta is off", async () => {
+    const { h, jkt, userId, accountId, body } = await approveFreeAccount({ BETA_PROGRAM: "" });
+    expect(body.status).toBe("approved");
     expect(body.seat_tier).toBe("free");
+    expect(body.tamma_ai_enabled).toBe(true);
+
+    // D1 still stores `accounts.tamma_ai_enabled = 0` (paid flag off, no migration needed).
+    expect(h.db.get("SELECT seat_tier, tamma_ai_enabled FROM accounts WHERE id = ?", accountId)).toEqual({
+      seat_tier: "free",
+      tamma_ai_enabled: 0,
+    });
+
+    const ring = await getKeyring(h.env.SEAT_SIGNING_KEYS_JSON);
+    const signInClaims = await verifySeatJwt(body.seat_jwt, ring.publicKeys, { issuer: "tamma-desktop-id", nowMs: h.clock.now });
+    expect(signInClaims).toMatchObject({
+      sub: userId,
+      tid: accountId,
+      seat_tier: "free",
+      tamma_ai_enabled: true,
+      surface: "desktop",
+      cnf: { jkt },
+    });
+    expect(signInClaims?.test_seat).toBeUndefined();
+
+    // Refreshing also mints a verified JWT with `{ seat_tier: "free", tamma_ai_enabled: true }`.
+    const r = await h.postJson("/api/v1/token/refresh", {
+      refresh_token: body.refresh_token,
+      device_id: deviceId,
+      key_thumbprint: jkt,
+    });
+    expect(r.status).toBe(200);
+    const refreshed = (await r.json()) as { seat_jwt: string; refresh_token: string; seat_tier: string; tamma_ai_enabled: boolean };
+    expect(refreshed.seat_tier).toBe("free");
+    expect(refreshed.tamma_ai_enabled).toBe(true);
+    const refreshClaims = await verifySeatJwt(refreshed.seat_jwt, ring.publicKeys, { issuer: "tamma-desktop-id", nowMs: h.clock.now });
+    expect(refreshClaims).toMatchObject({
+      sub: userId,
+      tid: accountId,
+      seat_tier: "free",
+      tamma_ai_enabled: true,
+      surface: "desktop",
+      cnf: { jkt },
+    });
+    expect(refreshClaims?.test_seat).toBeUndefined();
+
+    // Paid tier with stored tamma_ai_enabled = 0 stays fail-closed (`tamma_ai_enabled: false`).
+    h.db.raw.prepare("UPDATE accounts SET seat_tier = 'pro', tamma_ai_enabled = 0 WHERE id = ?").run(accountId);
+    const rPaidOff = await h.postJson("/api/v1/token/refresh", {
+      refresh_token: refreshed.refresh_token,
+      device_id: deviceId,
+      key_thumbprint: jkt,
+    });
+    expect(rPaidOff.status).toBe(200);
+    const paidOff = (await rPaidOff.json()) as { seat_jwt: string; seat_tier: string; tamma_ai_enabled: boolean };
+    expect(paidOff.seat_tier).toBe("pro");
+    expect(paidOff.tamma_ai_enabled).toBe(false);
+    expect(await verifySeatJwt(paidOff.seat_jwt, ring.publicKeys, { issuer: "tamma-desktop-id", nowMs: h.clock.now })).toMatchObject({
+      seat_tier: "pro",
+      tamma_ai_enabled: false,
+    });
+  });
+
+  it("fails closed with 401 invalid_grant on refresh when the account row is missing or has an invalid tier", async () => {
+    // 1. Account deleted between refresh rotation and mint() (e.g., racing erasure).
+    const { h, jkt, userId, body } = await approveFreeAccount({ BETA_PROGRAM: "" });
+    const db = h.db;
+    const origPrepare = db.prepare.bind(db);
+    db.prepare = (sql: string) => {
+      const st = origPrepare(sql);
+      if (!sql.includes("UPDATE desktop_devices SET refresh_token_hash")) return st;
+      return {
+        bind: (...a: unknown[]) => {
+          const b = st.bind(...a);
+          return {
+            ...b,
+            bind: b.bind.bind(b),
+            first: async () => {
+              const rotated = await b.first();
+              // Simulate concurrent erasure deleting the user/account right after rotation.
+              db.raw.prepare("DELETE FROM users WHERE id = ?").run(userId);
+              return rotated;
+            },
+            run: b.run.bind(b),
+            all: b.all.bind(b),
+          } as typeof b;
+        },
+      } as typeof st;
+    };
+    const rDeleted = await h.postJson("/api/v1/token/refresh", {
+      refresh_token: body.refresh_token,
+      device_id: deviceId,
+      key_thumbprint: jkt,
+    });
+    db.prepare = origPrepare;
+    expect(rDeleted.status).toBe(401);
+    expect(await rDeleted.json()).toEqual({ error: "invalid_grant" });
+
+    // 2. Account row has an unrecognized seat_tier value.
+    const second = await approveFreeAccount({ BETA_PROGRAM: "on" });
+    const origPrepare2 = second.h.db.prepare.bind(second.h.db);
+    second.h.db.prepare = (sql: string) => {
+      const st = origPrepare2(sql);
+      if (!sql.includes("SELECT seat_tier, tamma_ai_enabled FROM accounts")) return st;
+      return {
+        bind: (...a: unknown[]) => {
+          const b = st.bind(...a);
+          return {
+            ...b,
+            bind: b.bind.bind(b),
+            first: async () => ({ seat_tier: "unknown_tier", tamma_ai_enabled: 1 }),
+            run: b.run.bind(b),
+            all: b.all.bind(b),
+          } as typeof b;
+        },
+      } as typeof st;
+    };
+    const rBadTier = await second.h.postJson("/api/v1/token/refresh", {
+      refresh_token: second.body.refresh_token,
+      device_id: deviceId,
+      key_thumbprint: second.jkt,
+    });
+    second.h.db.prepare = origPrepare2;
+    expect(rBadTier.status).toBe(401);
+    expect(await rBadTier.json()).toEqual({ error: "invalid_grant" });
   });
 });

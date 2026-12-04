@@ -420,14 +420,19 @@ describe("test-seat-ops: atomic D1 batch end-to-end with TestD1 and Worker route
     expect(list.test_seats[0]).toMatchObject({ account_id: made.account_id, seat_id: made.seat_id, plan: "paid", active_devices: 1 });
   });
 
-  it("make creates a free test seat that stays free even with BETA_PROGRAM=on", async () => {
+  it("make creates a free test seat that stays free with Tamma AI Lite enabled even with BETA_PROGRAM=on", async () => {
     const h = await createHarness({ BETA_PROGRAM: "on" });
     const { client } = createSqliteD1HttpClient(h.db);
     const code = `tse_${randomToken(32)}`;
     const hex = createHash("sha256").update(code, "utf8").digest("hex");
 
     const made = await runMake({ label: "bench-free", plan: "free", codeSha256Hex: hex, actor: "ci", now: h.clock.now }, client);
-    expect(made).toMatchObject({ plan: "free", seat_tier: "free", tamma_ai_enabled: false });
+    expect(made).toMatchObject({ plan: "free", seat_tier: "free", tamma_ai_enabled: true });
+    expect(h.db.get("SELECT seat_tier, tamma_ai_enabled FROM accounts WHERE id = ?", made.account_id)).toEqual({
+      seat_tier: "free",
+      tamma_ai_enabled: 1,
+    });
+    expect(h.db.get("SELECT plan FROM test_seats WHERE account_id = ?", made.account_id)).toEqual({ plan: "free" });
 
     const k = await deviceKey("bench-free-1");
     const res = await h.postJson(
@@ -437,7 +442,8 @@ describe("test-seat-ops: atomic D1 batch end-to-end with TestD1 and Worker route
     );
     expect(res.status).toBe(200);
     const body = (await res.json()) as Record<string, any>;
-    expect(body).toMatchObject({ seat_tier: "free", tamma_ai_enabled: false, test_seat: true });
+    expect(body).toMatchObject({ seat_tier: "free", tamma_ai_enabled: true, test_seat: true });
+    expect(claimsOf(body.seat_jwt)).toMatchObject({ seat_tier: "free", tamma_ai_enabled: true, test_seat: true });
   });
 
   it("make rolls back the entire batch if the last audit-event insert fails, allowing clean retry with the same digest", async () => {
@@ -491,7 +497,7 @@ describe("test-seat-ops: atomic D1 batch end-to-end with TestD1 and Worker route
         { headers: await makeProof(h, k, "/api/v1/test-seats/enroll", code) },
       )
     ).json()) as Record<string, any>;
-    expect(enrolled).toMatchObject({ seat_tier: "free", tamma_ai_enabled: false });
+    expect(enrolled).toMatchObject({ seat_tier: "free", tamma_ai_enabled: true });
 
     // Concurrent set-plan dispatches serialize atomically: test_seats and accounts never disagree.
     requests.length = 0;
@@ -515,11 +521,11 @@ describe("test-seat-ops: atomic D1 batch end-to-end with TestD1 and Worker route
       made.account_id,
     )!;
     const expectedTier = tsRow.plan === "paid" ? "pro" : "free";
-    const expectedAi = tsRow.plan === "paid" ? 1 : 0;
-    expect(acRow).toEqual({ seat_tier: expectedTier, tamma_ai_enabled: expectedAi });
+    expect(acRow).toEqual({ seat_tier: expectedTier, tamma_ai_enabled: 1 });
 
     // Explicitly set to paid and confirm device refresh observes it.
-    await runSetPlan({ accountId: made.account_id, plan: "paid", actor: "ops", now: h.clock.now + 2000 }, client);
+    const setPaid = await runSetPlan({ accountId: made.account_id, plan: "paid", actor: "ops", now: h.clock.now + 2000 }, client);
+    expect(setPaid).toMatchObject({ plan: "paid", seat_tier: "pro", tamma_ai_enabled: true });
     h.clock.now += TEST_SEAT_REFRESH_MIN_INTERVAL_MS;
     const refreshed = await h.postJson(
       "/api/v1/token/refresh",
@@ -527,7 +533,27 @@ describe("test-seat-ops: atomic D1 batch end-to-end with TestD1 and Worker route
       { headers: await makeProof(h, k, "/api/v1/token/refresh", enrolled.refresh_token) },
     );
     expect(refreshed.status).toBe(200);
-    expect(await refreshed.json()).toMatchObject({ seat_tier: "pro", tamma_ai_enabled: true });
+    const paidBody = (await refreshed.json()) as Record<string, any>;
+    expect(paidBody).toMatchObject({ seat_tier: "pro", tamma_ai_enabled: true });
+
+    // Explicitly set back to free and confirm D1 stores seat_tier='free', tamma_ai_enabled=1 and refresh mints Lite.
+    const setFree = await runSetPlan({ accountId: made.account_id, plan: "free", actor: "ops", now: h.clock.now + 3000 }, client);
+    expect(setFree).toMatchObject({ plan: "free", seat_tier: "free", tamma_ai_enabled: true });
+    expect(h.db.get("SELECT seat_tier, tamma_ai_enabled FROM accounts WHERE id = ?", made.account_id)).toEqual({
+      seat_tier: "free",
+      tamma_ai_enabled: 1,
+    });
+    expect(h.db.get("SELECT plan FROM test_seats WHERE account_id = ?", made.account_id)).toEqual({ plan: "free" });
+    h.clock.now += TEST_SEAT_REFRESH_MIN_INTERVAL_MS;
+    const refreshedFree = await h.postJson(
+      "/api/v1/token/refresh",
+      { refresh_token: paidBody.refresh_token, device_id: k.deviceId, key_thumbprint: k.jkt },
+      { headers: await makeProof(h, k, "/api/v1/token/refresh", paidBody.refresh_token) },
+    );
+    expect(refreshedFree.status).toBe(200);
+    const freeBody = (await refreshedFree.json()) as Record<string, any>;
+    expect(freeBody).toMatchObject({ seat_tier: "free", tamma_ai_enabled: true });
+    expect(claimsOf(freeBody.seat_jwt)).toMatchObject({ seat_tier: "free", tamma_ai_enabled: true, test_seat: true });
 
     // Unknown account fails closed without writing events.
     const eventsBefore = h.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM test_seat_events")!.n;

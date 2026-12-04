@@ -493,7 +493,17 @@ export function AccountPage(
           <dt>{tr("account.plan")}</dt>
           <dd data-tier={s.seatTier}>{tierLabel(props.locale, s.seatTier)}</dd>
           <dt>{tr("account.ai")}</dt>
-          <dd>{s.tammaAiEnabled ? tr("account.ai.on") : props.betaOn && s.seatTier === "free" ? tr("beta.account") : props.billingEnabled ? tr("account.ai.off") : tr("plan.comingSoon")}</dd>
+          <dd>
+            {s.tammaAiEnabled && s.seatTier !== "free"
+              ? tr("account.ai.on")
+              : props.betaOn && s.seatTier === "free"
+                ? tr("beta.account")
+                : s.seatTier === "free"
+                  ? tr("account.ai.lite")
+                  : props.billingEnabled
+                    ? tr("account.ai.off")
+                    : tr("plan.comingSoon")}
+          </dd>
           {s.subscriptionStatus ? (
             <>
               <dt>{tr("account.status")}</dt>
@@ -1038,7 +1048,15 @@ export function AdminPage(
                     <td>
                       <span class="pill">{tierLabel(props.locale, acc.seat_tier)}</span>
                     </td>
-                    <td>{acc.tamma_ai_enabled ? tr("account.ai.on") : tr("account.ai.off")}</td>
+                    <td>
+                      {acc.tamma_ai_enabled
+                        ? tr("account.ai.on")
+                        : acc.seat_tier === "free"
+                          ? props.betaOn
+                            ? tr("beta.account")
+                            : tr("admin.ai.lite")
+                          : tr("account.ai.off")}
+                    </td>
                     <td>{fmtDate(props.locale, acc.created_at)}</td>
                   </tr>
                 ))}

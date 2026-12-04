@@ -134,8 +134,9 @@ export async function mintSeatJwt(
     nbf: iat,
     exp: iat + input.ttlSeconds,
     seat_tier: input.seatTier,
-    // Fail closed exactly like `SeatClaims::has_tamma_ai`: free never carries AI.
-    tamma_ai_enabled: input.tammaAiEnabled && input.seatTier !== "free",
+    // `free` + `tamma_ai_enabled: true` entitles Tamma AI Lite; full Tamma Brain
+    // still rejects `seat_tier === "free"` via `SeatClaims::has_tamma_ai`.
+    tamma_ai_enabled: input.tammaAiEnabled,
     surface: "desktop",
     cnf: { jkt: input.keyThumbprint },
     ...(input.testSeat === true ? { test_seat: true as const } : {}),

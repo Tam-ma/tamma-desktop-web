@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { Ctx } from "../src/context";
 import { b64urlDecode, b64urlEncode, b64urlJson, hmacSha256, randomToken, sha256, sha256B64url, utf8 } from "../src/lib/crypto";
 import { createSession, SESSION_COOKIE } from "../src/lib/session";
+import { getKeyring, verifySeatJwt } from "../src/lib/seat";
 import { signInWithMethod } from "../src/lib/users";
 import { FRESH_SIGN_IN_WINDOW_MS } from "../src/lib/action-levels";
 import { ENROLLMENT_CODE_TTL_MS, TEST_SEAT_REFRESH_MIN_INTERVAL_MS } from "../src/lib/test-seats";
@@ -406,17 +407,35 @@ describe("test seats: refresh", () => {
     expect(next.refresh_token).not.toBe(s.body.refresh_token);
   });
 
-  it("a free test seat stays free (no Tamma AI) even in the beta program, and the owner can change the plan", async () => {
+  it("a free test seat stays free with Tamma AI Lite enabled even in the beta program, and the owner can change the plan", async () => {
     const t = await setup({ BETA_PROGRAM: "on" });
+    const ring = await getKeyring(t.h.env.SEAT_SIGNING_KEYS_JSON);
     const s = await t.enrolled("free");
-    expect(s.body).toMatchObject({ seat_tier: "free", tamma_ai_enabled: false });
-    expect(claimsOf(s.body.seat_jwt)).toMatchObject({ seat_tier: "free", tamma_ai_enabled: false, test_seat: true });
+    expect(s.body).toMatchObject({ seat_tier: "free", tamma_ai_enabled: true, test_seat: true });
+    const enrollClaims = await verifySeatJwt(s.body.seat_jwt, ring.publicKeys, { issuer: "tamma-desktop-id", nowMs: t.h.clock.now });
+    expect(enrollClaims).toMatchObject({ seat_tier: "free", tamma_ai_enabled: true, test_seat: true });
+    expect(t.h.db.get("SELECT seat_tier, tamma_ai_enabled FROM accounts WHERE id = ?", s.account_id)).toEqual({
+      seat_tier: "free",
+      tamma_ai_enabled: 1,
+    });
 
+    // Existing production free test seats with legacy `accounts.tamma_ai_enabled = 0`
+    // still refresh to `{ seat_tier: "free", tamma_ai_enabled: true, test_seat: true }`.
+    t.h.db.raw.prepare("UPDATE accounts SET tamma_ai_enabled = 0 WHERE id = ?").run(s.account_id);
+    t.h.clock.now += TEST_SEAT_REFRESH_MIN_INTERVAL_MS;
+    const freeRefreshed = (await (await t.refresh(s.key, s.body.refresh_token)).json()) as Record<string, any>;
+    expect(freeRefreshed).toMatchObject({ seat_tier: "free", tamma_ai_enabled: true });
+    const freeRefreshClaims = await verifySeatJwt(freeRefreshed.seat_jwt, ring.publicKeys, { issuer: "tamma-desktop-id", nowMs: t.h.clock.now });
+    expect(freeRefreshClaims).toMatchObject({ seat_tier: "free", tamma_ai_enabled: true, test_seat: true });
+
+    // Switching to paid mints `{ seat_tier: "pro", tamma_ai_enabled: true, test_seat: true }`.
     const set = await t.h.postJson(`/api/v1/admin/test-seats/${s.account_id}/plan`, { plan: "paid" }, { jar: t.admin.jar, csrf: t.admin.csrf });
     expect(set.status).toBe(200);
     t.h.clock.now += TEST_SEAT_REFRESH_MIN_INTERVAL_MS;
-    const ok = (await (await t.refresh(s.key, s.body.refresh_token)).json()) as Record<string, any>;
+    const ok = (await (await t.refresh(s.key, freeRefreshed.refresh_token)).json()) as Record<string, any>;
     expect(ok).toMatchObject({ seat_tier: "pro", tamma_ai_enabled: true });
+    const paidClaims = await verifySeatJwt(ok.seat_jwt, ring.publicKeys, { issuer: "tamma-desktop-id", nowMs: t.h.clock.now });
+    expect(paidClaims).toMatchObject({ seat_tier: "pro", tamma_ai_enabled: true, test_seat: true });
   });
 
   it("a customer's refresh is unchanged: no proof needed and no test_seat claim", async () => {

@@ -84,13 +84,40 @@ describe("EdDSA seat JWT (tamma-brain-core/src/auth.rs wire format)", () => {
     expect(await verifySeatJwt(jwt, other.publicKeys, opts)).toBeNull();
   });
 
-  it("fails closed: free tier never carries tamma_ai_enabled", async () => {
+  it("allows free tier to carry tamma_ai_enabled: true for Tamma AI Lite, while preserving false as a fail-closed kill-switch", async () => {
     const ring = await loadKeyring(keyringJson(await generateSeatKey("k1")));
-    const { claims } = await mintSeatJwt(ring, {
+    const jkt = await deviceKeyThumbprint();
+
+    const freeLite = await mintSeatJwt(ring, {
       issuer: "i", seatId: "s", tenantId: "t", seatTier: "free", tammaAiEnabled: true,
-      keyThumbprint: await deviceKeyThumbprint(), nowMs: T0, ttlSeconds: 60,
+      keyThumbprint: jkt, nowMs: T0, ttlSeconds: 60,
     });
-    expect(claims.tamma_ai_enabled).toBe(false);
+    expect(freeLite.claims.seat_tier).toBe("free");
+    expect(freeLite.claims.tamma_ai_enabled).toBe(true);
+    const verifiedFreeLite = await verifySeatJwt(freeLite.jwt, ring.publicKeys, { issuer: "i", nowMs: T0 });
+    expect(verifiedFreeLite).toMatchObject({ seat_tier: "free", tamma_ai_enabled: true });
+
+    const freeOff = await mintSeatJwt(ring, {
+      issuer: "i", seatId: "s", tenantId: "t", seatTier: "free", tammaAiEnabled: false,
+      keyThumbprint: jkt, nowMs: T0, ttlSeconds: 60,
+    });
+    expect(freeOff.claims.seat_tier).toBe("free");
+    expect(freeOff.claims.tamma_ai_enabled).toBe(false);
+    expect(await verifySeatJwt(freeOff.jwt, ring.publicKeys, { issuer: "i", nowMs: T0 })).toMatchObject({
+      seat_tier: "free",
+      tamma_ai_enabled: false,
+    });
+
+    const proOff = await mintSeatJwt(ring, {
+      issuer: "i", seatId: "s", tenantId: "t", seatTier: "pro", tammaAiEnabled: false,
+      keyThumbprint: jkt, nowMs: T0, ttlSeconds: 60,
+    });
+    expect(proOff.claims.seat_tier).toBe("pro");
+    expect(proOff.claims.tamma_ai_enabled).toBe(false);
+    expect(await verifySeatJwt(proOff.jwt, ring.publicKeys, { issuer: "i", nowMs: T0 })).toMatchObject({
+      seat_tier: "pro",
+      tamma_ai_enabled: false,
+    });
   });
 
   it("refuses ids tamma-brain would reject and malformed key configs", async () => {

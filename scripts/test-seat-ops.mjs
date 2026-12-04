@@ -112,7 +112,7 @@ export function codeSha256HexToB64url(hex) {
 
 export function planEntitlement(plan) {
   const valid = validatePlan(plan);
-  return valid === "paid" ? { seatTier: "pro", tammaAiEnabled: 1 } : { seatTier: "free", tammaAiEnabled: 0 };
+  return valid === "paid" ? { seatTier: "pro", tammaAiEnabled: 1 } : { seatTier: "free", tammaAiEnabled: 1 };
 }
 
 export function formatWorkflowActor(raw) {

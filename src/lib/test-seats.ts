@@ -51,7 +51,7 @@ export function isTestSeatPlan(v: unknown): v is TestSeatPlan {
 
 /** What a test seat's plan entitles it to. Never touched by Stripe or the beta program. */
 export function planEntitlement(plan: TestSeatPlan): { seatTier: SeatTier; tammaAiEnabled: boolean } {
-  return plan === "paid" ? { seatTier: "pro", tammaAiEnabled: true } : { seatTier: "free", tammaAiEnabled: false };
+  return plan === "paid" ? { seatTier: "pro", tammaAiEnabled: true } : { seatTier: "free", tammaAiEnabled: true };
 }
 
 export function isEnrollmentCode(v: unknown): v is string {

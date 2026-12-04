@@ -38,6 +38,7 @@ constant time.
 - `{ "status": "approved", "seat_jwt", "refresh_token", "expires_at_ms", "seat_tier", "tamma_ai_enabled", "brain_url" }`
 
 `400 { "error": "invalid_grant" }`: unknown code, or a device/key mismatch.
+`401 { "error": "invalid_grant" }`: the approved account no longer exists or has an invalid seat tier.
 `503 { "error": "issuer_unavailable" }`: the signing keys are misconfigured.
 
 ### `POST /api/v1/device/approve` · `POST /api/v1/device/deny`
@@ -53,8 +54,8 @@ Request: `{ "refresh_token", "device_id", "key_thumbprint" }`
 
 - **Rotation:** the old refresh token stops working as soon as it's used. Store the new one atomically.
 - **Replay detection:** presenting a token that was already rotated revokes the whole device and returns `401 { "error": "refresh_token_reused" }`. The device must re-run the device flow with a **new** `device_id`, because revoked ids are tombstoned, here and in tamma-brain.
-- The tier and AI flag are read **live** from the account on every refresh, so Stripe changes take effect at the next refresh.
-- `401 { "error": "invalid_grant" }`: the token is unknown, expired (30-day sliding window) or revoked, or the device/key doesn't match.
+- Entitlement is resolved **live** on every refresh from the stored D1 billing columns (`accounts.seat_tier`, `accounts.tamma_ai_enabled`) into effective JWT claims, so Stripe changes take effect at the next refresh: paid accounts reflect their stored tier and AI flag; `free` accounts mint `seat_tier: "free"` with `tamma_ai_enabled: true` for Tamma AI Lite (or `seat_tier: "pro"` with `tamma_ai_enabled: true` while `BETA_PROGRAM=on`, including for canceled/unpaid accounts); test seats always follow `test_seats.plan`.
+- `401 { "error": "invalid_grant" }`: the token is unknown, expired (30-day sliding window) or revoked, the device/key doesn't match, or the account is missing or has an invalid seat tier.
 
 ### `POST /api/v1/token/revoke`
 Request: `{ "refresh_token", "device_id", "key_thumbprint" }` → `200 { "revoked": true | false }`.
@@ -79,7 +80,7 @@ sig     Ed25519(ASCII(b64url(header) "." b64url(payload)))
 
 - A test seat's token also has `"test_seat":true`. Customers' tokens never have the field ([TEST-SEATS.md](TEST-SEATS.md)).
 - `sub` is the seat (user) id and `tid` is the tenant (account) id. Both satisfy `is_valid_id`.
-- `tamma_ai_enabled` is never `true` on the `free` tier, which matches `SeatClaims::has_tamma_ai`.
+- Free seats mint `seat_tier: "free"` with `tamma_ai_enabled: true` for Tamma AI Lite (or `seat_tier: "pro"` with `tamma_ai_enabled: true` for real free accounts while `BETA_PROGRAM=on`); full Tamma Brain still rejects `seat_tier: "free"` via `SeatClaims::has_tamma_ai`.
 - `expires_at_ms == exp * 1000`. The lifetime comes from `SEAT_JWT_TTL_SECONDS` (default 900).
 - Public keys: `GET /.well-known/tamma-seat-keys.json` →
   `{ "issuer", "audience", "active_kid", "keys": [{ "kid", "alg": "EdDSA", "public_key_b64url" }], "tamma_brain_seat_pubkeys" }`.

@@ -121,6 +121,7 @@ export async function loadD1Summary(c: Ctx): Promise<{
     account_id: r.account_id,
     email: r.email,
     seat_tier: isSeatTier(r.seat_tier) ? r.seat_tier : "free",
+    // Stored paid Tamma AI entitlement; free accounts still receive Tamma AI Lite.
     tamma_ai_enabled: r.tamma_ai_enabled === 1 && r.seat_tier !== "free",
     subscription_status: r.subscription_status,
     created_at: r.created_at,

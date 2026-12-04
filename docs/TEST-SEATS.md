@@ -18,7 +18,7 @@ enrollment code. After that it refreshes like any Desktop device.
 Every admin POST needs the session cookie and the CSRF token, like the rest of
 `/api/v1/admin`.
 
-- `paid` means `seat_tier: "pro"` with Tamma AI. `free` means `seat_tier: "free"` without it.
+- `paid` means `seat_tier: "pro"` with `tamma_ai_enabled: true` (full Tamma Brain or Tamma AI Lite). `free` means `seat_tier: "free"` with `tamma_ai_enabled: true` (Tamma AI Lite only; full Tamma Brain still rejects `free` seats).
 - The plan comes only from the owner. Stripe never touches a test seat (it has
   no customer), and the beta program does not lift a free test seat to pro.
 
