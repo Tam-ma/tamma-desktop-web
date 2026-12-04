@@ -138,8 +138,8 @@ export async function discover(issuer: string, fetchImpl: typeof fetch, nowMs: n
   try {
     const res = await fetchImpl(`${issuer}/.well-known/openid-configuration`, {
       headers: { Accept: "application/json" },
-      // A redirect is an answer we don't accept, not an address to follow.
-      redirect: "error",
+      // Use manual redirects for Workers so the status check can reject them.
+      redirect: "manual",
       signal: AbortSignal.timeout(5000),
     });
     if (!res.ok) throw new Error("status");
@@ -256,7 +256,7 @@ export async function oidcProfile(c: Ctx, code: string, verifier: string, redire
       client_id: cfg.clientId,
       code_verifier: verifier,
     }),
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) throw new OidcExchangeError("token_http");

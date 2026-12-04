@@ -111,6 +111,37 @@ describe("OIDC sign-in on the web (PKCE, discovery)", () => {
     }
   });
 
+  it("refuses a discovery redirect even when its body is a valid discovery document", async () => {
+    const url = `${ISSUER}/.well-known/openid-configuration`;
+    const doc = {
+      issuer: ISSUER,
+      authorization_endpoint: `${ISSUER}/authorize`,
+      token_endpoint: `${ISSUER}/token`,
+      jwks_uri: `${ISSUER}/.well-known/jwks.json`,
+    };
+    h.mock.on(url, () => Response.json(doc, { status: 302, headers: { Location: "https://other.test/discovery" } }));
+
+    const res = await h.request("/auth/oidc/start");
+    expect(res.status).toBe(503);
+    expect(res.headers.get("location")).toBeNull();
+    expect(h.mock.calls).toMatchObject([{ url, init: { redirect: "manual" } }]);
+  });
+
+  it("refuses a token endpoint redirect without signing in", async () => {
+    const url = `${ISSUER}/token`;
+    const token = await issuer.accessToken(CLIENT_ID, issuer.nextUser, Math.floor(h.clock.now / 1000));
+    h.mock.on(url, () => Response.json({ access_token: token }, { status: 302, headers: { Location: "https://other.test/token" } }));
+
+    const { res, jar } = await webSignIn(h, issuer);
+    expect(res.status).toBe(400);
+    expect(jar.get(SESSION_COOKIE)).toBeUndefined();
+    expect(h.db.get("SELECT 1 FROM users")).toBeUndefined();
+    expect(h.mock.calls).toMatchObject([
+      { url: `${ISSUER}/.well-known/openid-configuration`, init: { redirect: "manual" } },
+      { url, init: { method: "POST", redirect: "manual" } },
+    ]);
+  });
+
   it("finds the same account when sub, email and roles change", async () => {
     await webSignIn(h, issuer);
     const userId = h.db.get<{ user_id: string }>("SELECT user_id FROM login_methods WHERE kind = 'oidc'")!.user_id;
