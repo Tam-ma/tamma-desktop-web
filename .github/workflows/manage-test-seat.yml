@@ -25,10 +25,6 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: test-seats-production
-  cancel-in-progress: false
-
 jobs:
   manage:
     name: Update or revoke test seat in production D1
@@ -36,7 +32,7 @@ jobs:
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - name: Enforce main branch and required secrets
         env:
@@ -58,15 +54,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: pnpm/action-setup@v4
-
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
 
       - name: Run test seat action
         env:

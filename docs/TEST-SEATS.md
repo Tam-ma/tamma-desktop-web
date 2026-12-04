@@ -42,15 +42,19 @@ For headless or CI benchmark runs, the **Make test seat** workflow
 machine — only its lowercase 64-character hex SHA-256 digest is sent to GitHub.
 
 ```sh
-# 1. Generate a tse_<43 base64url chars> code into a 0600 file and print only its SHA-256 hex (no newline):
+set -euo pipefail
 umask 077
+
+# 1. Generate a tse_<43 base64url chars> code into a new 0600 file (fail if it already exists)
+#    and print only its lowercase hex SHA-256 (no newline):
 CODE_SHA256=$(node -e '
   const { randomBytes, createHash } = require("node:crypto");
   const { writeFileSync } = require("node:fs");
   const code = "tse_" + randomBytes(32).toString("base64url");
-  writeFileSync("enrollment-code.txt", code, { mode: 0o600 });
+  writeFileSync("enrollment-code.txt", code, { mode: 0o600, flag: "wx" });
   process.stdout.write(createHash("sha256").update(code, "utf8").digest("hex"));
 ')
+[ -n "$CODE_SHA256" ]
 
 # 2. Dispatch "Make test seat" against main / production:
 gh workflow run "Make test seat" \

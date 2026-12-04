@@ -1,42 +1,43 @@
 import { createHash, webcrypto } from "node:crypto";
+import type { SQLInputValue } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import {
-  buildMakeTestSeatSql,
-  buildRevokeSql,
-  buildSetPlanSql,
   codeSha256HexToB64url,
+  createCloudflareD1Client,
   ENROLLMENT_CODE_TTL_MS,
   formatWorkflowActor,
+  resolveD1DatabaseUuid,
   runMake,
   runRevoke,
   runSetPlan,
-  sqlInt,
-  sqlString,
   validateAccountId,
   validateCodeSha256,
   validateLabel,
   validatePlan,
-  type D1Executor,
+  type D1Client,
 } from "../scripts/test-seat-ops.mjs";
 import { b64urlDecode, b64urlEncode, b64urlJson, randomToken, sha256, sha256B64url, utf8 } from "../src/lib/crypto";
 import { TEST_SEAT_REFRESH_MIN_INTERVAL_MS } from "../src/lib/test-seats";
 import type { TestD1 } from "./helpers/d1";
 import { createHarness, json, type Harness } from "./helpers/harness";
 
-function sqliteExecutor(db: TestD1): D1Executor {
+/** Real SQLite-backed D1Client matching Cloudflare D1 REST `/query` semantics (`{ sql, params }`). */
+function sqliteD1Client(db: TestD1): D1Client {
   return {
-    async query(sql: string) {
-      return db.raw.prepare(sql).all() as Array<Record<string, unknown>>;
-    },
-    async execFile(sql: string) {
-      db.raw.exec("BEGIN");
-      try {
-        db.raw.exec(sql);
-        db.raw.exec("COMMIT");
-      } catch (e) {
-        db.raw.exec("ROLLBACK");
-        throw e;
+    async query(sql: string, params: unknown[] = []) {
+      const stmt = db.raw.prepare(sql);
+      const args = params as SQLInputValue[];
+      if (/^\s*SELECT\b/i.test(sql)) {
+        return {
+          results: stmt.all(...args) as Array<Record<string, unknown>>,
+          changes: 0,
+        };
       }
+      const res = stmt.run(...args);
+      return {
+        results: [],
+        changes: Number(res.changes),
+      };
     },
   };
 }
@@ -129,7 +130,7 @@ describe("test-seat-ops: validation and encoding", () => {
     }
   });
 
-  it("validates plan, account_id, workflow actor, and SQL literal formatters", () => {
+  it("validates plan, account_id, and workflow actor", () => {
     expect(validatePlan("free")).toBe("free");
     expect(validatePlan("paid")).toBe("paid");
     for (const bad of ["pro", "PAID", "free ", "", null, undefined]) {
@@ -146,30 +147,111 @@ describe("test-seat-ops: validation and encoding", () => {
     expect(formatWorkflowActor("'; DROP TABLE users;")).toBe("workflow:DROPTABLEusers");
     expect(formatWorkflowActor("")).toBe("workflow:unknown");
     expect(formatWorkflowActor(undefined)).toBe("workflow:unknown");
+  });
+});
 
-    expect(sqlString("a'b''c")).toBe("'a''b''''c'");
-    expect(() => sqlString("bad\0nul")).toThrow();
-    expect(sqlInt(42)).toBe("42");
-    expect(() => sqlInt(Number.NaN)).toThrow();
-    expect(() => sqlInt(1.5)).toThrow();
+describe("test-seat-ops: Cloudflare D1 REST HTTP API client", () => {
+  const CF_ACCOUNT = "0123456789abcdef0123456789abcdef";
+  const CF_TOKEN = "cf-test-token";
+  const DB_UUID = "11111111-2222-3333-4444-555555555555";
+
+  it("resolves D1 database UUID via REST list API and fails closed when missing or on error", async () => {
+    const calls: Array<{ url: string; auth: string | null }> = [];
+    const fetchOk = (async (input: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(input), auth: new Headers(init?.headers).get("authorization") });
+      return json({
+        success: true,
+        result: [
+          { name: "other-db", uuid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" },
+          { name: "tamma-desktop-web", uuid: DB_UUID },
+        ],
+      });
+    }) as typeof fetch;
+
+    const uuid = await resolveD1DatabaseUuid({ cfAccountId: CF_ACCOUNT, cfApiToken: CF_TOKEN, fetchImpl: fetchOk });
+    expect(uuid).toBe(DB_UUID);
+    expect(calls).toEqual([
+      {
+        url: `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/d1/database?name=tamma-desktop-web`,
+        auth: `Bearer ${CF_TOKEN}`,
+      },
+    ]);
+
+    const fetchMissing = (async () => json({ success: true, result: [] })) as typeof fetch;
+    await expect(resolveD1DatabaseUuid({ cfAccountId: CF_ACCOUNT, cfApiToken: CF_TOKEN, fetchImpl: fetchMissing })).rejects.toThrow(
+      /not found/i,
+    );
+
+    const fetchErr = (async () => new Response("forbidden", { status: 403 })) as typeof fetch;
+    await expect(resolveD1DatabaseUuid({ cfAccountId: CF_ACCOUNT, cfApiToken: CF_TOKEN, fetchImpl: fetchErr })).rejects.toThrow(
+      /HTTP 403/,
+    );
+  });
+
+  it("executes parameterized /query requests and fails set-plan when concurrent revoke yields meta.changes === 0", async () => {
+    const sent: Array<{ url: string; body: { sql: string; params: unknown[] } }> = [];
+    const fetchMock = (async (input: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { sql: string; params: unknown[] };
+      sent.push({ url: String(input), body });
+      // Simulate concurrent web admin revocation: guarded UPDATE matches 0 rows.
+      return json({
+        success: true,
+        result: [{ success: true, results: [], meta: { changes: 0 } }],
+      });
+    }) as typeof fetch;
+
+    const client = createCloudflareD1Client({
+      cfAccountId: CF_ACCOUNT,
+      cfApiToken: CF_TOKEN,
+      databaseUuid: DB_UUID,
+      fetchImpl: fetchMock,
+    });
+
+    await expect(runSetPlan({ accountId: "acct_race", plan: "free", actor: "ops", now: 1_000 }, client)).rejects.toThrow(
+      /not found or already revoked/i,
+    );
+    // Must stop immediately after the guarded UPDATE returns changes === 0 (no accounts update or event insert).
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.url).toBe(`https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/d1/database/${DB_UUID}/query`);
+    expect(sent[0]!.body).toEqual({
+      sql: "UPDATE test_seats SET plan = ? WHERE account_id = ? AND revoked_at IS NULL",
+      params: ["free", "acct_race"],
+    });
+  });
+
+  it("fails closed when D1 /query returns HTTP error or statement failure", async () => {
+    const httpErr = createCloudflareD1Client({
+      cfAccountId: CF_ACCOUNT,
+      cfApiToken: CF_TOKEN,
+      databaseUuid: DB_UUID,
+      fetchImpl: (async () => new Response("boom", { status: 500 })) as typeof fetch,
+    });
+    await expect(httpErr.query("SELECT 1")).rejects.toThrow(/HTTP 500/);
+
+    const stmtErr = createCloudflareD1Client({
+      cfAccountId: CF_ACCOUNT,
+      cfApiToken: CF_TOKEN,
+      databaseUuid: DB_UUID,
+      fetchImpl: (async () => json({ success: true, result: [{ success: false }] })) as typeof fetch,
+    });
+    await expect(stmtErr.query("SELECT 1")).rejects.toThrow(/statement failed/i);
   });
 });
 
 describe("test-seat-ops: end-to-end with TestD1 and Worker routes", () => {
   it("make creates a paid test seat that enrolls end-to-end via POST /api/v1/test-seats/enroll", async () => {
     const h = await createHarness({ ADMIN_EMAILS: "owner@example.com", BETA_PROGRAM: "on" });
-    const exec = sqliteExecutor(h.db);
+    const client = sqliteD1Client(h.db);
 
     const code = `tse_${randomToken(32)}`;
     const codeSha256Hex = createHash("sha256").update(code, "utf8").digest("hex");
 
     const made = await runMake(
       { label: "bench-ci-paid", plan: "paid", codeSha256Hex, actor: "mahmoud", now: h.clock.now },
-      exec,
+      client,
     );
     expect(made).toMatchObject({
       action: "make",
-      label: "bench-ci-paid",
       plan: "paid",
       seat_tier: "pro",
       tamma_ai_enabled: true,
@@ -177,6 +259,8 @@ describe("test-seat-ops: end-to-end with TestD1 and Worker routes", () => {
     });
     expect(made.account_id).toMatch(/^acct_[0-9a-f]{32}$/);
     expect(made.seat_id).toMatch(/^usr_[0-9a-f]{32}$/);
+    // Never echoes raw env label in structured output (CodeQL hygiene).
+    expect("label" in made).toBe(false);
 
     // Verify D1 rows match createTestSeat + issueEnrollmentCode exactly.
     const user = h.db.get<{ email: string; email_verified_at: number | null; display_name: string }>(
@@ -250,11 +334,11 @@ describe("test-seat-ops: end-to-end with TestD1 and Worker routes", () => {
 
   it("make creates a free test seat that stays free even with BETA_PROGRAM=on", async () => {
     const h = await createHarness({ BETA_PROGRAM: "on" });
-    const exec = sqliteExecutor(h.db);
+    const client = sqliteD1Client(h.db);
     const code = `tse_${randomToken(32)}`;
     const hex = createHash("sha256").update(code, "utf8").digest("hex");
 
-    const made = await runMake({ label: "bench-free", plan: "free", codeSha256Hex: hex, actor: "ci", now: h.clock.now }, exec);
+    const made = await runMake({ label: "bench-free", plan: "free", codeSha256Hex: hex, actor: "ci", now: h.clock.now }, client);
     expect(made).toMatchObject({ plan: "free", seat_tier: "free", tamma_ai_enabled: false });
 
     const k = await deviceKey("bench-free-1");
@@ -268,13 +352,13 @@ describe("test-seat-ops: end-to-end with TestD1 and Worker routes", () => {
     expect(body).toMatchObject({ seat_tier: "free", tamma_ai_enabled: false, test_seat: true });
   });
 
-  it("safely escapes SQL injection payloads in label and rolls back atomically on duplicate code_sha256", async () => {
+  it("binds SQL injection payloads safely via params and cleans up on duplicate code_sha256 or mid-insert error", async () => {
     const h = await createHarness();
-    const exec = sqliteExecutor(h.db);
+    const client = sqliteD1Client(h.db);
     const hostileLabel = "bench '; DROP TABLE test_seats; --";
     const hex = createHash("sha256").update(`tse_${randomToken(32)}`, "utf8").digest("hex");
 
-    const made = await runMake({ label: hostileLabel, plan: "paid", codeSha256Hex: hex, actor: "octocat", now: h.clock.now }, exec);
+    const made = await runMake({ label: hostileLabel, plan: "paid", codeSha256Hex: hex, actor: "octocat", now: h.clock.now }, client);
     expect(h.db.get<{ label: string }>("SELECT label FROM test_seats WHERE account_id = ?", made.account_id)).toEqual({
       label: hostileLabel,
     });
@@ -282,23 +366,39 @@ describe("test-seat-ops: end-to-end with TestD1 and Worker routes", () => {
       display_name: hostileLabel,
     });
 
-    // Reusing the exact same code_sha256 hits PRIMARY KEY constraint and rolls back all inserts.
+    // Reusing the exact same code_sha256 fails closed without creating orphan rows.
     const usersBefore = h.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM users")!.n;
     const accountsBefore = h.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM accounts")!.n;
     await expect(
-      runMake({ label: "second-seat", plan: "paid", codeSha256Hex: hex, actor: "octocat", now: h.clock.now }, exec),
-    ).rejects.toThrow();
+      runMake({ label: "second-seat", plan: "paid", codeSha256Hex: hex, actor: "octocat", now: h.clock.now }, client),
+    ).rejects.toThrow(/already exists/i);
+    expect(h.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM users")!.n).toBe(usersBefore);
+    expect(h.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM accounts")!.n).toBe(accountsBefore);
+
+    // Mid-creation failure (e.g., racing code insert) rolls back user + cascaded account/test_seat.
+    const failingClient: D1Client = {
+      async query(sql, params) {
+        if (sql.includes("INSERT INTO test_seat_enrollment_codes")) {
+          throw new Error("simulated UNIQUE constraint failure");
+        }
+        return client.query(sql, params);
+      },
+    };
+    const hex2 = createHash("sha256").update(`tse_${randomToken(32)}`, "utf8").digest("hex");
+    await expect(
+      runMake({ label: "rollback-test", plan: "paid", codeSha256Hex: hex2, actor: "octocat", now: h.clock.now }, failingClient),
+    ).rejects.toThrow(/simulated/);
     expect(h.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM users")!.n).toBe(usersBefore);
     expect(h.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM accounts")!.n).toBe(accountsBefore);
   });
 
   it("set-plan updates a live seat, affects next device refresh, and rejects missing or revoked seats", async () => {
     const h = await createHarness({ BETA_PROGRAM: "on" });
-    const exec = sqliteExecutor(h.db);
+    const client = sqliteD1Client(h.db);
     const code = `tse_${randomToken(32)}`;
     const hex = createHash("sha256").update(code, "utf8").digest("hex");
 
-    const made = await runMake({ label: "bench-plan", plan: "free", codeSha256Hex: hex, actor: "ci", now: h.clock.now }, exec);
+    const made = await runMake({ label: "bench-plan", plan: "free", codeSha256Hex: hex, actor: "ci", now: h.clock.now }, client);
     const k = await deviceKey("bench-plan-1");
     const enrolled = (await (
       await h.postJson(
@@ -310,7 +410,7 @@ describe("test-seat-ops: end-to-end with TestD1 and Worker routes", () => {
     expect(enrolled).toMatchObject({ seat_tier: "free", tamma_ai_enabled: false });
 
     // Upgrade via set-plan
-    const updated = await runSetPlan({ accountId: made.account_id, plan: "paid", actor: "ops", now: h.clock.now + 1000 }, exec);
+    const updated = await runSetPlan({ accountId: made.account_id, plan: "paid", actor: "ops", now: h.clock.now + 1000 }, client);
     expect(updated).toEqual({
       action: "set-plan",
       account_id: made.account_id,
@@ -330,16 +430,20 @@ describe("test-seat-ops: end-to-end with TestD1 and Worker routes", () => {
     expect(await refreshed.json()).toMatchObject({ seat_tier: "pro", tamma_ai_enabled: true });
 
     // Unknown account fails closed.
-    await expect(runSetPlan({ accountId: "acct_doesnotexist", plan: "free", actor: "ops" }, exec)).rejects.toThrow(/not found/i);
+    await expect(runSetPlan({ accountId: "acct_doesnotexist", plan: "free", actor: "ops" }, client)).rejects.toThrow(
+      /not found or already revoked/i,
+    );
 
     // Revoked seat fails closed on set-plan.
-    await runRevoke({ accountId: made.account_id, actor: "ops", now: h.clock.now }, exec, h.mock.fetch);
-    await expect(runSetPlan({ accountId: made.account_id, plan: "free", actor: "ops" }, exec)).rejects.toThrow(/already revoked/i);
+    await runRevoke({ accountId: made.account_id, actor: "ops", now: h.clock.now }, client, h.mock.fetch);
+    await expect(runSetPlan({ accountId: made.account_id, plan: "free", actor: "ops" }, client)).rejects.toThrow(
+      /not found or already revoked/i,
+    );
   });
 
   it("revoke stops devices/codes/sessions, notifies tamma-brain, and clears erasure_jobs when logged", async () => {
     const h = await createHarness();
-    const exec = sqliteExecutor(h.db);
+    const client = sqliteD1Client(h.db);
     const brainCalls: Array<{ path: string; body: unknown }> = [];
     h.mock.on("https://brain.test/v1/devices/revoke", async (u, init) => {
       brainCalls.push({ path: u.pathname, body: JSON.parse(String(init?.body ?? "{}")) });
@@ -352,7 +456,7 @@ describe("test-seat-ops: end-to-end with TestD1 and Worker routes", () => {
 
     const code = `tse_${randomToken(32)}`;
     const hex = createHash("sha256").update(code, "utf8").digest("hex");
-    const made = await runMake({ label: "bench-revoke", plan: "paid", codeSha256Hex: hex, actor: "ci", now: h.clock.now }, exec);
+    const made = await runMake({ label: "bench-revoke", plan: "paid", codeSha256Hex: hex, actor: "ci", now: h.clock.now }, client);
     const k = await deviceKey("bench-rev-1");
     const enrolled = (await (
       await h.postJson(
@@ -378,7 +482,7 @@ describe("test-seat-ops: end-to-end with TestD1 and Worker routes", () => {
         brainUrl: "https://brain.test",
         brainToken: "brain-admin-test",
       },
-      exec,
+      client,
       h.mock.fetch,
     );
     expect(res).toEqual({
@@ -386,6 +490,7 @@ describe("test-seat-ops: end-to-end with TestD1 and Worker routes", () => {
       account_id: made.account_id,
       seat_id: made.seat_id,
       revoked: true,
+      already_revoked: false,
       devices_revoked: 1,
       brain_notified: true,
     });
@@ -410,7 +515,7 @@ describe("test-seat-ops: end-to-end with TestD1 and Worker routes", () => {
     );
     expect(refreshAfter.status).toBe(401);
 
-    // Idempotent second revoke: 0 newly revoked devices, still succeeds.
+    // Idempotent second revoke: reports already_revoked: true and devices_revoked: 0.
     const again = await runRevoke(
       {
         accountId: made.account_id,
@@ -419,70 +524,62 @@ describe("test-seat-ops: end-to-end with TestD1 and Worker routes", () => {
         brainUrl: "https://brain.test",
         brainToken: "brain-admin-test",
       },
-      exec,
+      client,
       h.mock.fetch,
     );
-    expect(again).toMatchObject({ revoked: true, devices_revoked: 0, brain_notified: true });
+    expect(again).toMatchObject({ revoked: true, already_revoked: true, devices_revoked: 0, brain_notified: true });
   });
 
-  it("revoke keeps erasure_jobs queued when tamma-brain is unreachable or omits logged:true", async () => {
+  it("revoke keeps erasure_jobs pending when tamma-brain is unreachable, omits logged:true, or secrets are missing", async () => {
     const h = await createHarness();
-    const exec = sqliteExecutor(h.db);
+    const client = sqliteD1Client(h.db);
     h.mock.on("https://brain.test/v1/seats/erase", () => json({ erased: true })); // missing logged: true
 
-    const hex = createHash("sha256").update(`tse_${randomToken(32)}`, "utf8").digest("hex");
-    const made = await runMake({ label: "bench-brain-down", plan: "paid", codeSha256Hex: hex, actor: "ci", now: h.clock.now }, exec);
-
-    const res = await runRevoke(
+    // 1. tamma-brain omits logged: true -> brain_notified: false, erasure job stays queued.
+    const hex1 = createHash("sha256").update(`tse_${randomToken(32)}`, "utf8").digest("hex");
+    const s1 = await runMake({ label: "bench-brain-unlogged", plan: "paid", codeSha256Hex: hex1, actor: "ci", now: h.clock.now }, client);
+    const r1 = await runRevoke(
       {
-        accountId: made.account_id,
+        accountId: s1.account_id,
         actor: "ops",
         now: h.clock.now + 100,
         brainUrl: "https://brain.test",
         brainToken: "brain-admin-test",
       },
-      exec,
+      client,
       h.mock.fetch,
     );
-    expect(res).toMatchObject({ revoked: true, brain_notified: false, brain_reason: "not_logged" });
-    expect(h.db.get("SELECT attempts, last_error FROM erasure_jobs WHERE tenant_id = ?", made.account_id)).toEqual({
+    expect(r1).toMatchObject({ revoked: true, brain_notified: false, brain_reason: "not_logged" });
+    expect(h.db.get("SELECT attempts, last_error FROM erasure_jobs WHERE tenant_id = ?", s1.account_id)).toEqual({
       attempts: 1,
-      last_error: "brain",
+      last_error: "not_logged",
+    });
+
+    // 2. Both TAMMA_BRAIN_URL and TAMMA_BRAIN_ADMIN_TOKEN unset -> MUST NOT discard erasure_jobs!
+    const hex2 = createHash("sha256").update(`tse_${randomToken(32)}`, "utf8").digest("hex");
+    const s2 = await runMake({ label: "bench-no-brain", plan: "free", codeSha256Hex: hex2, actor: "ci", now: h.clock.now }, client);
+    const r2 = await runRevoke({ accountId: s2.account_id, actor: "ops", now: h.clock.now + 10 }, client, h.mock.fetch);
+    expect(r2).toMatchObject({ revoked: true, brain_notified: false, brain_reason: "unconfigured" });
+    expect(h.db.get("SELECT attempts, last_error FROM erasure_jobs WHERE tenant_id = ?", s2.account_id)).toEqual({
+      attempts: 1,
+      last_error: "unconfigured",
+    });
+
+    // 3. Only one of TAMMA_BRAIN_URL / TAMMA_BRAIN_ADMIN_TOKEN set -> erasure_jobs stays pending.
+    const hex3 = createHash("sha256").update(`tse_${randomToken(32)}`, "utf8").digest("hex");
+    const s3 = await runMake({ label: "bench-half-brain", plan: "free", codeSha256Hex: hex3, actor: "ci", now: h.clock.now }, client);
+    const r3 = await runRevoke(
+      { accountId: s3.account_id, actor: "ops", now: h.clock.now + 20, brainUrl: "https://brain.test" },
+      client,
+      h.mock.fetch,
+    );
+    expect(r3).toMatchObject({ revoked: true, brain_notified: false, brain_reason: "misconfigured" });
+    expect(h.db.get("SELECT attempts, last_error FROM erasure_jobs WHERE tenant_id = ?", s3.account_id)).toEqual({
+      attempts: 1,
+      last_error: "misconfigured",
     });
 
     // Unknown account fails closed.
-    await expect(runRevoke({ accountId: "acct_missing", actor: "ops" }, exec, h.mock.fetch)).rejects.toThrow(/not found/i);
-  });
-
-  it("revoke handles unconfigured and misconfigured tamma-brain settings", async () => {
-    const h = await createHarness();
-    const exec = sqliteExecutor(h.db);
-
-    const hex1 = createHash("sha256").update(`tse_${randomToken(32)}`, "utf8").digest("hex");
-    const s1 = await runMake({ label: "bench-no-brain", plan: "free", codeSha256Hex: hex1, actor: "ci", now: h.clock.now }, exec);
-    const r1 = await runRevoke({ accountId: s1.account_id, actor: "ops", now: h.clock.now + 10 }, exec, h.mock.fetch);
-    expect(r1).toMatchObject({ revoked: true, brain_notified: true, brain_reason: "unconfigured" });
-    expect(h.db.get("SELECT COUNT(*) AS n FROM erasure_jobs WHERE tenant_id = ?", s1.account_id)).toEqual({ n: 0 });
-
-    const hex2 = createHash("sha256").update(`tse_${randomToken(32)}`, "utf8").digest("hex");
-    const s2 = await runMake({ label: "bench-half-brain", plan: "free", codeSha256Hex: hex2, actor: "ci", now: h.clock.now }, exec);
-    const r2 = await runRevoke(
-      { accountId: s2.account_id, actor: "ops", now: h.clock.now + 20, brainUrl: "https://brain.test" },
-      exec,
-      h.mock.fetch,
-    );
-    expect(r2).toMatchObject({ revoked: true, brain_notified: false, brain_reason: "misconfigured" });
-    expect(h.db.get("SELECT COUNT(*) AS n FROM erasure_jobs WHERE tenant_id = ?", s2.account_id)).toEqual({ n: 1 });
-  });
-
-  it("SQL builders never include BEGIN/COMMIT (D1 --file manages the transaction)", () => {
-    const hex = "a".repeat(64);
-    const makeSql = buildMakeTestSeatSql({ label: "bench", plan: "paid", codeSha256Hex: hex, actor: "a", now: 1 }).sql;
-    const planSql = buildSetPlanSql({ accountId: "acct_1", plan: "free", actor: "a", now: 1 }).sql;
-    const revSql = buildRevokeSql({ accountId: "acct_1", seatId: "usr_1", deviceIds: ["dev-1"], actor: "a", now: 1 }).sql;
-    for (const s of [makeSql, planSql, revSql]) {
-      expect(s).not.toMatch(/\bBEGIN\b/i);
-      expect(s).not.toMatch(/\bCOMMIT\b/i);
-    }
+    await expect(runRevoke({ accountId: "acct_missing", actor: "ops" }, client, h.mock.fetch)).rejects.toThrow(/not found/i);
   });
 });
