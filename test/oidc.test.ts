@@ -189,6 +189,35 @@ describe("OIDC sign-in service (public client, PKCE)", () => {
     expect(h.db.get<{ fresh_auth_at: number | null }>("SELECT fresh_auth_at FROM sessions ORDER BY created_at DESC LIMIT 1")!.fresh_auth_at).toBeNull();
   });
 
+  it("Desktop device flow works for an account that only has the sign-in service (no GitHub)", async () => {
+    const { deviceKeyThumbprint } = await import("./helpers/harness");
+    const { getKeyring, verifySeatJwt } = await import("../src/lib/seat");
+    const jkt = await deviceKeyThumbprint();
+    const start = (await (await h.postJson("/api/v1/device/start", { device_id: "desk-1", key_thumbprint: jkt })).json()) as { device_code: string; user_code: string };
+    // The browser opens /device, is sent to sign in, signs in with the service and comes back.
+    const jar = new CookieJar();
+    const toLogin = await h.request(`/device?code=${start.user_code}`, { jar });
+    const next = new URL(toLogin.headers.get("location")!, "https://desktop.test").searchParams.get("next")!;
+    const { res } = await oidcSignIn(h, jar, `?redirect_to=${encodeURIComponent(next)}`);
+    expect(res.headers.get("location")).toBe(`/device?code=${start.user_code}`);
+    const csrf = h.db.get<{ csrf_token: string }>("SELECT csrf_token FROM sessions ORDER BY created_at DESC LIMIT 1")!.csrf_token;
+    expect((await h.postJson("/api/v1/device/approve", { user_code: start.user_code }, { jar, csrf })).status).toBe(200);
+    h.clock.now += 5000;
+    const polled = (await (await h.postJson("/api/v1/device/poll", { device_code: start.device_code, device_id: "desk-1", key_thumbprint: jkt })).json()) as {
+      status: string;
+      seat_jwt: string;
+    };
+    expect(polled.status).toBe("approved");
+    const ids = h.db.get<{ user_id: string; account_id: string }>(
+      "SELECT m.user_id, a.id AS account_id FROM login_methods m JOIN accounts a ON a.owner_user_id = m.user_id WHERE m.kind = 'oidc'",
+    )!;
+    const ring = await getKeyring(h.env.SEAT_SIGNING_KEYS_JSON);
+    const claims = await verifySeatJwt(polled.seat_jwt, ring.publicKeys, { issuer: "tamma-desktop-id", nowMs: h.clock.now });
+    // Brain keys the seat on Tamma's own ids, never a provider id.
+    expect(claims).toMatchObject({ sub: ids.user_id, tid: ids.account_id });
+    expect(h.db.get("SELECT 1 FROM login_methods WHERE kind = 'github'")).toBeUndefined();
+  });
+
   it("lets Connect forms redirect to the sign-in service (CSP form-action)", async () => {
     const csp = (await h.request("/login")).headers.get("content-security-policy")!;
     const formAction = csp.split("; ").find((d) => d.startsWith("form-action"))!;

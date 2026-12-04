@@ -187,7 +187,7 @@ function providerConfigured(c: Ctx, p: Provider): boolean {
   return p === "oidc" ? oidcConfig(c.env) !== null : providerCreds(c, p) !== null;
 }
 
-function methodOf(c: Ctx, p: Provider, profile: ProviderProfile): { kind: MethodKind; issuer: string } {
+function methodOf(c: Ctx, p: Provider): { kind: MethodKind; issuer: string } {
   if (p === "github") return { kind: "github", issuer: GITHUB_ISSUER };
   if (p === "google") return { kind: "google", issuer: GOOGLE_ISSUER };
   return { kind: "oidc", issuer: oidcConfig(c.env)!.issuer };
@@ -324,7 +324,7 @@ for (const provider of PROVIDERS) {
     }
     const now = c.var.deps.now();
     const method = {
-      ...methodOf(c, provider, profile),
+      ...methodOf(c, provider),
       subject: profile.providerUserId,
       email: profile.email,
       displayName: profile.displayName,
