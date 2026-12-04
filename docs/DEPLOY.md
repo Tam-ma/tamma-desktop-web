@@ -79,8 +79,12 @@ How it works:
   `type: "user"` with `mode: "access"`.
 - An unknown `kid` re-reads the JWKS, at most every 30 s. If the JWKS can't
   be fetched, sign-in fails closed.
-- Accounts key on the token's `properties.id`, never `sub`, because `sub`
-  changes when the email or roles do.
+- Accounts key on the pair (issuer, `properties.id`), never `sub`, because
+  `sub` changes when the email or roles do. The issuer is part of the key, so
+  stage, QA and production issuers can coexist; changing `OIDC_ISSUER` makes
+  new identities rather than reusing the old ones.
+- Seats are unchanged: the service only proves who the person is, and this
+  site still issues its own session and Brain seat JWTs.
 - The site keeps its own session. It stores none of the service's tokens:
   the access token is verified and dropped, and the refresh token is never kept.
 - A fresh sign-in (action levels) sends `prompt=login&max_age=0` and trusts the token's `auth_time`.

@@ -129,6 +129,32 @@ describe("OIDC sign-in service (public client, PKCE)", () => {
     expect(h.db.get<{ user_id: string }>("SELECT user_id FROM sessions ORDER BY created_at DESC LIMIT 1")!.user_id).toBe(userId);
   });
 
+  it("keys the link on (issuer, properties.id): the same id at another issuer is a different identity", async () => {
+    await oidcSignIn(h);
+    // Same database, now pointed at another issuer (e.g. stage vs production) with the same properties.id.
+    const OTHER = "https://id.other-issuer.test";
+    resetOidcVerifiers();
+    const h2Env = { ...h.env, OIDC_ISSUER: OTHER };
+    const signer = await newSigner("o1");
+    h.mock
+      .on(`${OTHER}/.well-known/jwks.json`, () => json({ keys: [signer.jwk] }))
+      .on(`${OTHER}/token`, async () =>
+        json({ access_token: await signToken(signer, accessClaims(h.clock.now, { iss: OTHER }, { email: "noor2@example.com" })), token_type: "bearer" }),
+      );
+    const jar = new CookieJar();
+    const start = await h.app.request("https://desktop.test/auth/oidc/start", {}, h2Env);
+    jar.absorb(start);
+    const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
+    const res = await h.app.request(`https://desktop.test/auth/oidc/callback?code=c&state=${state}`, { headers: { cookie: jar.header() } }, h2Env);
+    expect(res.status).toBe(302);
+    const rows = h.db.raw.prepare("SELECT issuer, subject, user_id FROM login_methods WHERE kind = 'oidc' ORDER BY issuer").all() as Array<{ issuer: string; subject: string; user_id: string }>;
+    expect(rows.map((r) => [r.issuer, r.subject])).toEqual([
+      [ISSUER, "user-123"],
+      [OTHER, "user-123"],
+    ]);
+    expect(rows[0]!.user_id).not.toBe(rows[1]!.user_id);
+  });
+
   it("never matches an existing account by email", async () => {
     const existing = await h.login("noor@example.com");
     const { res, jar } = await oidcSignIn(h);
