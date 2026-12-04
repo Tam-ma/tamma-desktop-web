@@ -7,13 +7,19 @@ export declare const CLOUDFLARE_API_BASE: string;
 
 export type TestSeatPlan = "free" | "paid";
 
+export interface D1Statement {
+  sql: string;
+  params?: Array<string | number>;
+}
+
 export interface D1QueryResult {
   results: Array<Record<string, unknown>>;
   changes: number;
 }
 
 export interface D1Client {
-  query(sql: string, params?: unknown[]): Promise<D1QueryResult>;
+  query(sql: string, params?: Array<string | number>): Promise<D1QueryResult>;
+  batch(statements: D1Statement[]): Promise<D1QueryResult[]>;
 }
 
 export declare function isValidId(s: unknown): s is string;
@@ -25,6 +31,7 @@ export declare function codeSha256HexToB64url(hex: unknown): string;
 export declare function planEntitlement(plan: unknown): { seatTier: "free" | "pro"; tammaAiEnabled: 0 | 1 };
 export declare function formatWorkflowActor(raw: unknown): string;
 export declare function randomId(prefix: string): string;
+export declare function stringifyParams(params?: unknown[]): string[];
 
 export declare function resolveD1DatabaseUuid(opts: {
   cfAccountId: string;

@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 /**
  * Fail-closed Cloudflare D1 HTTP API operations for GitHub Actions test-seat workflows:
- *   - make:     create a test seat + store SHA-256(enrollment_code) via parameterized D1 /query calls
- *   - set-plan: update a live test seat's plan ('free' | 'paid'), verifying meta.changes > 0
- *   - revoke:   revoke a test seat, its devices/codes/sessions, queue erasure_jobs, and notify tamma-brain
+ *   - make:     create a test seat + store SHA-256(enrollment_code) in one atomic D1 `batch`
+ *   - set-plan: update a live test seat's plan ('free' | 'paid') in one atomic D1 `batch`
+ *   - revoke:   revoke a test seat, devices/codes/sessions, and queue erasure_jobs in one atomic D1 `batch`, then notify tamma-brain
  *
  * Security invariants:
  *   - Never accepts or logs plaintext `tse_` enrollment codes (only lowercase 64-char hex SHA-256).
  *   - Converts lowercase hex SHA-256 -> unpadded 43-char base64url to match `sha256B64url(code)`.
- *   - Uses Cloudflare D1 REST `/query` with bound `params` (no SQL string interpolation, no DB-blocking /import).
+ *   - Uses Cloudflare D1 REST `/query` with transactional `{"batch":[...]}` and string `params`
+ *     per the D1 REST OpenAPI schema (no SQL interpolation, no DB-blocking `/import`).
  *   - Never discards pending `erasure_jobs` unless `tamma-brain` confirms `logged: true`.
  *   - Never logs raw `process.env` values or secrets.
  */
@@ -144,6 +145,19 @@ function assertTimestamp(now) {
 }
 
 /**
+ * Coerce bound parameters to strings per Cloudflare D1 REST `/query` OpenAPI schema (`params: string[]`).
+ * Callers must use literal `NULL` in SQL rather than binding `null`/`undefined`.
+ */
+export function stringifyParams(params = []) {
+  if (!Array.isArray(params)) throw new Error("D1 params must be an array");
+  return params.map((p) => {
+    if (typeof p === "string") return p;
+    if (typeof p === "number" && Number.isSafeInteger(p)) return String(p);
+    throw new Error("D1 REST params must be strings or safe integers (use SQL NULL for null values)");
+  });
+}
+
+/**
  * Resolve a Cloudflare D1 database UUID by exact name via the Cloudflare REST API.
  * Fails closed if the database does not exist (never auto-creates).
  */
@@ -195,8 +209,9 @@ export async function resolveD1DatabaseUuid({
 }
 
 /**
- * Create a D1 client that executes parameterized SQL statements via
- * `POST /accounts/{account_id}/d1/database/{uuid}/query` (never the DB-blocking `/import` endpoint).
+ * Create a D1 client over `POST /accounts/{account_id}/d1/database/{uuid}/query`:
+ *   - `query(sql, params)`: executes one parameterized statement (`{ sql, params: string[] }`)
+ *   - `batch(statements)`: executes all statements atomically in one D1 transaction (`{ batch: [...] }`)
  */
 export function createCloudflareD1Client({
   cfAccountId,
@@ -215,45 +230,64 @@ export function createCloudflareD1Client({
 
   const endpoint = `${apiBase.replace(/\/+$/, "")}/accounts/${encodeURIComponent(cfAccountId)}/d1/database/${encodeURIComponent(databaseUuid)}/query`;
 
+  async function postQuery(payload, expectedCount) {
+    let res;
+    try {
+      res = await fetchImpl(endpoint, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${cfApiToken.trim()}`,
+          Accept: "application/json",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+        redirect: "manual",
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch {
+      throw new Error("Cloudflare D1 query request failed (network or timeout)");
+    }
+    if (!res.ok) {
+      throw new Error(`Cloudflare D1 query failed with HTTP ${res.status}`);
+    }
+    let body;
+    try {
+      body = await res.json();
+    } catch {
+      throw new Error("Cloudflare D1 query returned non-JSON response");
+    }
+    if (!body || body.success !== true || !Array.isArray(body.result) || body.result.length < expectedCount) {
+      throw new Error("Cloudflare D1 query reported failure");
+    }
+    const out = [];
+    for (let i = 0; i < expectedCount; i++) {
+      const item = body.result[i];
+      if (!item || item.success !== true) {
+        throw new Error("Cloudflare D1 statement failed");
+      }
+      out.push({
+        results: Array.isArray(item.results) ? item.results : [],
+        changes: Number(item.meta?.changes ?? 0),
+      });
+    }
+    return out;
+  }
+
   return {
     databaseUuid,
     async query(sql, params = []) {
-      let res;
-      try {
-        res = await fetchImpl(endpoint, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${cfApiToken.trim()}`,
-            Accept: "application/json",
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({ sql, params }),
-          redirect: "manual",
-          signal: AbortSignal.timeout(15_000),
-        });
-      } catch {
-        throw new Error("Cloudflare D1 query request failed (network or timeout)");
+      const [first] = await postQuery({ sql, params: stringifyParams(params) }, 1);
+      return first;
+    },
+    async batch(statements) {
+      if (!Array.isArray(statements) || statements.length === 0) {
+        throw new Error("D1 batch must contain at least one statement");
       }
-      if (!res.ok) {
-        throw new Error(`Cloudflare D1 query failed with HTTP ${res.status}`);
-      }
-      let body;
-      try {
-        body = await res.json();
-      } catch {
-        throw new Error("Cloudflare D1 query returned non-JSON response");
-      }
-      if (!body || body.success !== true || !Array.isArray(body.result) || body.result.length === 0) {
-        throw new Error("Cloudflare D1 query reported failure");
-      }
-      const first = body.result[0];
-      if (!first || first.success !== true) {
-        throw new Error("Cloudflare D1 statement failed");
-      }
-      return {
-        results: Array.isArray(first.results) ? first.results : [],
-        changes: Number(first.meta?.changes ?? 0),
-      };
+      const batch = statements.map((s) => ({
+        sql: s.sql,
+        params: stringifyParams(s.params ?? []),
+      }));
+      return postQuery({ batch }, batch.length);
     },
   };
 }
@@ -348,8 +382,8 @@ export async function notifyBrainForRevoke({
 }
 
 /**
- * Create a test seat and insert its one-time enrollment code hash via parameterized D1 queries.
- * Cleans up the created user (ON DELETE CASCADE) if any subsequent insert fails.
+ * Create a test seat, its enrollment code hash, and both audit events in ONE
+ * atomic D1 `batch` transaction. If any statement fails, D1 rolls back the entire batch.
  */
 export async function runMake(opts, client) {
   const validLabel = validateLabel(opts.label);
@@ -366,54 +400,36 @@ export async function runMake(opts, client) {
   const email = `${seatId}@${TEST_SEAT_EMAIL_DOMAIN}`;
   const expiresAtMs = now + ENROLLMENT_CODE_TTL_MS;
 
-  // Fail closed before creating any user/account if the enrollment code hash already exists.
-  const existingCode = await client.query(
-    "SELECT 1 AS present FROM test_seat_enrollment_codes WHERE code_hash = ? LIMIT 1",
-    [codeHash],
-  );
-  if (existingCode.results.length > 0) {
-    throw new Error("Enrollment code hash already exists");
-  }
+  const nowStr = String(now);
+  const expiresStr = String(expiresAtMs);
+  const aiStr = String(ent.tammaAiEnabled);
 
-  let userInserted = false;
-  try {
-    await client.query(
-      "INSERT INTO users (id, email, email_verified_at, display_name, avatar_url, created_at, updated_at) VALUES (?, ?, NULL, ?, NULL, ?, ?)",
-      [seatId, email, validLabel, now, now],
-    );
-    userInserted = true;
-
-    await client.query(
-      "INSERT INTO accounts (id, owner_user_id, seat_tier, tamma_ai_enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-      [accountId, seatId, ent.seatTier, ent.tammaAiEnabled, now, now],
-    );
-    await client.query(
-      "INSERT INTO test_seats (account_id, user_id, label, plan, created_by, revoked_at, created_at) VALUES (?, ?, ?, ?, ?, NULL, ?)",
-      [accountId, seatId, validLabel, validPlan, createdBy, now],
-    );
-    await client.query(
-      "INSERT INTO test_seat_enrollment_codes (code_hash, account_id, created_by, expires_at, used_at, created_at) VALUES (?, ?, ?, ?, NULL, ?)",
-      [codeHash, accountId, createdBy, expiresAtMs, now],
-    );
-  } catch (err) {
-    if (userInserted) {
-      try {
-        await client.query("DELETE FROM users WHERE id = ?", [seatId]);
-      } catch {
-        // best-effort cleanup
-      }
-    }
-    throw err;
-  }
-
-  await client.query(
-    "INSERT INTO test_seat_events (id, account_id, kind, actor_user_id, device_id, detail, created_at) VALUES (?, ?, 'created', ?, NULL, ?, ?)",
-    [createdEventId, accountId, createdBy, validPlan, now],
-  );
-  await client.query(
-    "INSERT INTO test_seat_events (id, account_id, kind, actor_user_id, device_id, detail, created_at) VALUES (?, ?, 'code_issued', ?, NULL, NULL, ?)",
-    [codeEventId, accountId, createdBy, now],
-  );
+  await client.batch([
+    {
+      sql: "INSERT INTO users (id, email, email_verified_at, display_name, avatar_url, created_at, updated_at) VALUES (?, ?, NULL, ?, NULL, ?, ?)",
+      params: [seatId, email, validLabel, nowStr, nowStr],
+    },
+    {
+      sql: "INSERT INTO accounts (id, owner_user_id, seat_tier, tamma_ai_enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+      params: [accountId, seatId, ent.seatTier, aiStr, nowStr, nowStr],
+    },
+    {
+      sql: "INSERT INTO test_seats (account_id, user_id, label, plan, created_by, revoked_at, created_at) VALUES (?, ?, ?, ?, ?, NULL, ?)",
+      params: [accountId, seatId, validLabel, validPlan, createdBy, nowStr],
+    },
+    {
+      sql: "INSERT INTO test_seat_enrollment_codes (code_hash, account_id, created_by, expires_at, used_at, created_at) VALUES (?, ?, ?, ?, NULL, ?)",
+      params: [codeHash, accountId, createdBy, expiresStr, nowStr],
+    },
+    {
+      sql: "INSERT INTO test_seat_events (id, account_id, kind, actor_user_id, device_id, detail, created_at) VALUES (?, ?, 'created', ?, NULL, ?, ?)",
+      params: [createdEventId, accountId, createdBy, validPlan, nowStr],
+    },
+    {
+      sql: "INSERT INTO test_seat_events (id, account_id, kind, actor_user_id, device_id, detail, created_at) VALUES (?, ?, 'code_issued', ?, NULL, NULL, ?)",
+      params: [codeEventId, accountId, createdBy, nowStr],
+    },
+  ]);
 
   return {
     action: "make",
@@ -428,8 +444,9 @@ export async function runMake(opts, client) {
 }
 
 /**
- * Update a live test seat's plan. Checks `meta.changes` on the guarded UPDATE
- * so a missing or concurrently revoked seat fails closed.
+ * Update a live test seat's plan and audit event in ONE atomic D1 `batch`
+ * transaction. Concurrent `set-plan` calls serialize cleanly and a missing or
+ * revoked seat fails closed (`meta.changes === 0`).
  */
 export async function runSetPlan(opts, client) {
   const validAccountId = validateAccountId(opts.accountId);
@@ -439,36 +456,45 @@ export async function runSetPlan(opts, client) {
   const eventId = validateAccountId(opts.eventId ?? randomId("tse"));
   const ent = planEntitlement(validPlan);
 
-  const seatUpdate = await client.query(
-    "UPDATE test_seats SET plan = ? WHERE account_id = ? AND revoked_at IS NULL",
-    [validPlan, validAccountId],
-  );
-  if (seatUpdate.changes === 0) {
+  const nowStr = String(now);
+  const aiStr = String(ent.tammaAiEnabled);
+
+  const results = await client.batch([
+    {
+      sql: "UPDATE test_seats SET plan = ? WHERE account_id = ? AND revoked_at IS NULL",
+      params: [validPlan, validAccountId],
+    },
+    {
+      sql: `UPDATE accounts SET seat_tier = ?, tamma_ai_enabled = ?, updated_at = ?
+             WHERE id = ? AND EXISTS (SELECT 1 FROM test_seats WHERE account_id = ? AND revoked_at IS NULL)`,
+      params: [ent.seatTier, aiStr, nowStr, validAccountId, validAccountId],
+    },
+    {
+      sql: `INSERT INTO test_seat_events (id, account_id, kind, actor_user_id, device_id, detail, created_at)
+            SELECT ?, account_id, 'plan_set', ?, NULL, ?, ?
+              FROM test_seats WHERE account_id = ? AND revoked_at IS NULL`,
+      params: [eventId, actorId, validPlan, nowStr, validAccountId],
+    },
+    {
+      sql: "SELECT account_id, user_id FROM test_seats WHERE account_id = ? AND revoked_at IS NULL LIMIT 1",
+      params: [validAccountId],
+    },
+  ]);
+
+  const seatUpdate = results[0];
+  const acctUpdate = results[1];
+  const seat = results[3]?.results?.[0];
+  if (
+    !seatUpdate ||
+    seatUpdate.changes === 0 ||
+    !acctUpdate ||
+    acctUpdate.changes === 0 ||
+    !seat ||
+    typeof seat.account_id !== "string" ||
+    typeof seat.user_id !== "string"
+  ) {
     throw new Error("Test seat not found or already revoked");
   }
-
-  const acctUpdate = await client.query(
-    `UPDATE accounts SET seat_tier = ?, tamma_ai_enabled = ?, updated_at = ?
-      WHERE id = ? AND EXISTS (SELECT 1 FROM test_seats WHERE account_id = ? AND revoked_at IS NULL)`,
-    [ent.seatTier, ent.tammaAiEnabled, now, validAccountId, validAccountId],
-  );
-  if (acctUpdate.changes === 0) {
-    throw new Error("Test seat not found or already revoked");
-  }
-
-  const seatLookup = await client.query(
-    "SELECT account_id, user_id FROM test_seats WHERE account_id = ? LIMIT 1",
-    [validAccountId],
-  );
-  const seat = seatLookup.results[0];
-  if (!seat || typeof seat.account_id !== "string" || typeof seat.user_id !== "string") {
-    throw new Error("Test seat not found or already revoked");
-  }
-
-  await client.query(
-    "INSERT INTO test_seat_events (id, account_id, kind, actor_user_id, device_id, detail, created_at) VALUES (?, ?, 'plan_set', ?, NULL, ?, ?)",
-    [eventId, seat.account_id, actorId, validPlan, now],
-  );
 
   return {
     action: "set-plan",
@@ -481,9 +507,10 @@ export async function runSetPlan(opts, client) {
 }
 
 /**
- * Revoke a test seat, its devices, enrollment codes, sessions and device-auth
- * requests, queue `erasure_jobs`, and notify `tamma-brain`. Keeps `erasure_jobs`
- * pending unless `tamma-brain` confirms `logged: true`.
+ * Revoke a test seat, its devices/codes/sessions/device-auth requests, queue
+ * `erasure_jobs`, and log the `revoked` event in ONE atomic D1 `batch`
+ * transaction. Notifies `tamma-brain` only after the atomic batch succeeds, and
+ * deletes `erasure_jobs` only when `tamma-brain` confirms `logged: true`.
  */
 export async function runRevoke(opts, client, fetchImpl = fetch) {
   const validAccountId = validateAccountId(opts.accountId);
@@ -492,11 +519,18 @@ export async function runRevoke(opts, client, fetchImpl = fetch) {
   const jobId = validateAccountId(opts.jobId ?? randomId("erase"));
   const eventId = validateAccountId(opts.eventId ?? randomId("tse"));
 
-  const seatLookup = await client.query(
-    "SELECT account_id, user_id, revoked_at FROM test_seats WHERE account_id = ? LIMIT 1",
-    [validAccountId],
-  );
-  const seat = seatLookup.results[0];
+  const [seatLookup, deviceLookup] = await client.batch([
+    {
+      sql: "SELECT account_id, user_id, revoked_at FROM test_seats WHERE account_id = ? LIMIT 1",
+      params: [validAccountId],
+    },
+    {
+      sql: "SELECT device_id, revoked_at FROM desktop_devices WHERE account_id = ?",
+      params: [validAccountId],
+    },
+  ]);
+
+  const seat = seatLookup?.results?.[0];
   if (!seat || typeof seat.account_id !== "string" || typeof seat.user_id !== "string") {
     throw new Error("Test seat not found");
   }
@@ -504,40 +538,46 @@ export async function runRevoke(opts, client, fetchImpl = fetch) {
   const dbSeatId = seat.user_id;
   const alreadyRevoked = seat.revoked_at !== null && seat.revoked_at !== undefined;
 
-  const deviceLookup = await client.query(
-    "SELECT device_id, revoked_at FROM desktop_devices WHERE account_id = ?",
-    [dbAccountId],
-  );
-  const devices = deviceLookup.results;
-  const deviceIds = devices
+  const deviceIds = (deviceLookup?.results ?? [])
     .map((d) => d.device_id)
     .filter((id) => typeof id === "string" && isValidId(id));
 
-  const seatRevoke = await client.query(
-    "UPDATE test_seats SET revoked_at = COALESCE(revoked_at, ?), revoked_by = COALESCE(revoked_by, ?) WHERE account_id = ?",
-    [now, actorId, dbAccountId],
-  );
-  if (seatRevoke.changes === 0) {
+  const nowStr = String(now);
+  const revokeResults = await client.batch([
+    {
+      sql: "UPDATE test_seats SET revoked_at = COALESCE(revoked_at, ?), revoked_by = COALESCE(revoked_by, ?) WHERE account_id = ?",
+      params: [nowStr, actorId, dbAccountId],
+    },
+    {
+      sql: "UPDATE desktop_devices SET revoked_at = COALESCE(revoked_at, ?), refresh_token_hash = NULL WHERE account_id = ? AND (revoked_at IS NULL OR refresh_token_hash IS NOT NULL)",
+      params: [nowStr, dbAccountId],
+    },
+    {
+      sql: "DELETE FROM test_seat_enrollment_codes WHERE account_id = ?",
+      params: [dbAccountId],
+    },
+    {
+      sql: "DELETE FROM sessions WHERE user_id = ? OR account_id = ?",
+      params: [dbSeatId, dbAccountId],
+    },
+    {
+      sql: "DELETE FROM device_auth_requests WHERE approved_account_id = ?",
+      params: [dbAccountId],
+    },
+    {
+      sql: "INSERT INTO erasure_jobs (id, tenant_id, seat_id, device_ids, stripe_customer_id, created_at, updated_at) VALUES (?, ?, ?, ?, NULL, ?, ?)",
+      params: [jobId, dbAccountId, dbSeatId, JSON.stringify(deviceIds), nowStr, nowStr],
+    },
+    {
+      sql: "INSERT INTO test_seat_events (id, account_id, kind, actor_user_id, device_id, detail, created_at) VALUES (?, ?, 'revoked', ?, NULL, NULL, ?)",
+      params: [eventId, dbAccountId, actorId, nowStr],
+    },
+  ]);
+
+  if (!revokeResults[0] || revokeResults[0].changes === 0) {
     throw new Error("Test seat not found");
   }
-
-  const devRevoke = await client.query(
-    "UPDATE desktop_devices SET revoked_at = COALESCE(revoked_at, ?), refresh_token_hash = NULL WHERE account_id = ? AND (revoked_at IS NULL OR refresh_token_hash IS NOT NULL)",
-    [now, dbAccountId],
-  );
-  const devicesRevoked = devRevoke.changes;
-
-  await client.query("DELETE FROM test_seat_enrollment_codes WHERE account_id = ?", [dbAccountId]);
-  await client.query("DELETE FROM sessions WHERE user_id = ? OR account_id = ?", [dbSeatId, dbAccountId]);
-  await client.query("DELETE FROM device_auth_requests WHERE approved_account_id = ?", [dbAccountId]);
-  await client.query(
-    "INSERT INTO erasure_jobs (id, tenant_id, seat_id, device_ids, stripe_customer_id, created_at, updated_at) VALUES (?, ?, ?, ?, NULL, ?, ?)",
-    [jobId, dbAccountId, dbSeatId, JSON.stringify(deviceIds), now, now],
-  );
-  await client.query(
-    "INSERT INTO test_seat_events (id, account_id, kind, actor_user_id, device_id, detail, created_at) VALUES (?, ?, 'revoked', ?, NULL, NULL, ?)",
-    [eventId, dbAccountId, actorId, now],
-  );
+  const devicesRevoked = revokeResults[1]?.changes ?? 0;
 
   const brain = await notifyBrainForRevoke({
     brainUrl: opts.brainUrl,
@@ -553,7 +593,7 @@ export async function runRevoke(opts, client, fetchImpl = fetch) {
   } else {
     await client.query(
       "UPDATE erasure_jobs SET device_ids = ?, attempts = attempts + 1, last_error = ?, updated_at = ? WHERE id = ?",
-      [JSON.stringify(brain.failedDeviceIds), brain.reason ?? "brain", now, jobId],
+      [JSON.stringify(brain.failedDeviceIds), brain.reason ?? "brain", nowStr, jobId],
     );
   }
 
