@@ -62,6 +62,14 @@ describe("account export and deletion", () => {
     expect(text).not.toMatch(/csrf|token_hash|refresh_token/i);
   });
 
+  it("export notes state the Tamma AI run data retention the Elsa cells use (7 days)", async () => {
+    const { jar } = await h.login("retention@example.com");
+    const body = (await (await h.request("/api/v1/account/export", { jar })).json()) as { notes: string[] };
+    const aiNote = body.notes.find((n) => n.startsWith("Tamma AI"));
+    expect(aiNote).toContain("keeps it for at most 7 days");
+    expect(JSON.stringify(body.notes)).not.toMatch(/48 ?h(ours)?/i);
+  });
+
   it("export includes the subscription id, approved device sign-in requests and sign-in links", async () => {
     const { jar, userId, accountId } = await h.login("more@example.com");
     seed(userId, accountId);

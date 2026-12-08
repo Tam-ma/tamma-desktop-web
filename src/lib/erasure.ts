@@ -164,7 +164,7 @@ export async function buildAccountExport(c: Ctx, s: ErasureSubject): Promise<Acc
     },
     notes: [
       "Payment details are held by Stripe, not by Tamma. Use 'Manage billing' to see invoices.",
-      "Tamma AI only receives run metadata from Tamma Desktop (never code), keeps it for at most 48 hours, and is cleared when the account is deleted. It is not stored here.",
+      "Tamma AI only receives run metadata from Tamma Desktop (never code), keeps it for at most 7 days, and is cleared when the account is deleted. It is not stored here.",
       "Privacy policy: https://tamma.dev/privacy",
     ],
   };
