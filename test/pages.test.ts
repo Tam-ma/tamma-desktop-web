@@ -26,6 +26,18 @@ describe("website & portal pages", () => {
     expect(html).not.toContain("$0");
   });
 
+  it("tells Mac users how to open an unsigned download, in English and Arabic", async () => {
+    const h = await createHarness();
+    const command = '<pre class="install-cmd" dir="ltr"><code>xattr -dr com.apple.quarantine /Applications/TammaDesktop.app</code></pre>';
+    const en = await (await h.request("/?lang=en")).text();
+    expect(en).toContain("Open Anyway");
+    expect(en).toContain("is damaged");
+    expect(en).toContain(command);
+    const ar = await (await h.request("/?lang=ar")).text();
+    expect(ar).toContain("«تالف»");
+    expect(ar).toContain(command);
+  });
+
   it("redirects /download?platform=... to canonical GitHub release assets", async () => {
     const h = await createHarness();
     const cases: [string, string][] = [

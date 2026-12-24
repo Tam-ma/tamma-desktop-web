@@ -61,6 +61,8 @@ export function HomePage(props: PageProps & { downloadBase: string; deleted?: bo
           </a>
         </div>
         <p class="muted-text">{tr("home.unsigned")}</p>
+        <p class="muted-text">{tr("home.macDamaged")}</p>
+        <pre class="install-cmd" dir="ltr"><code>xattr -dr com.apple.quarantine /Applications/TammaDesktop.app</code></pre>
       </section>
 
       <section aria-labelledby="features-heading">
