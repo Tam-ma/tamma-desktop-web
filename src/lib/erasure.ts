@@ -11,6 +11,7 @@
  *     keys + the Tamma AI Lite Durable Object);
  *   - Stripe: delete the customer (cancels its subscriptions).
  */
+import { t } from "../views/i18n";
 import { loadDoc, type ActionLevelsDoc } from "./action-levels";
 import { waitUntil, type Ctx, type SessionUser } from "../context";
 import type { Env } from "../env";
@@ -162,11 +163,7 @@ export async function buildAccountExport(c: Ctx, s: ErasureSubject): Promise<Acc
       document: actionLevels,
       history: actionLevelEvents.map((e) => ({ ...e, created_at: iso(e.created_at) ?? "" })),
     },
-    notes: [
-      "Payment details are held by Stripe, not by Tamma. Use 'Manage billing' to see invoices.",
-      "Tamma AI only receives run metadata from Tamma Desktop (never code), keeps it for at most 7 days, and is cleared when the account is deleted. It is not stored here.",
-      "Privacy policy: https://tamma.dev/privacy",
-    ],
+    notes: [t(c.var.locale, "export.note.payment"), t(c.var.locale, "export.note.ai"), t(c.var.locale, "export.note.privacy")],
   };
 }
 

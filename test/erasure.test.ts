@@ -68,6 +68,16 @@ describe("account export and deletion", () => {
     const aiNote = body.notes.find((n) => n.startsWith("Tamma AI"));
     expect(aiNote).toContain("keeps it for at most 7 days");
     expect(JSON.stringify(body.notes)).not.toMatch(/48 ?h(ours)?|two days|2 days/i);
+    expect(aiNote).toContain("A run that is waiting for your answer is kept until you answer or cancel it, or until the wait ends.");
+  });
+
+  it("export notes are in Arabic for someone who uses the site in Arabic", async () => {
+    const { jar } = await h.login("arabic@example.com");
+    const body = (await (await h.request("/api/v1/account/export?lang=ar", { jar })).json()) as { notes: string[] };
+    expect(body.notes).toHaveLength(3);
+    expect(body.notes[1]).toContain("7 أيام");
+    expect(body.notes[1]).toContain("ينتظر ردك");
+    expect(body.notes[2]).toContain("https://tamma.dev/privacy");
   });
 
   it("export includes the subscription id, approved device sign-in requests and sign-in links", async () => {
