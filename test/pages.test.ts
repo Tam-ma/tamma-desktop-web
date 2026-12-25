@@ -28,14 +28,13 @@ describe("website & portal pages", () => {
 
   it("tells Mac users how to open an unsigned download, in English and Arabic", async () => {
     const h = await createHarness();
-    const command = '<pre class="install-cmd" dir="ltr"><code>xattr -dr com.apple.quarantine /Applications/TammaDesktop.app</code></pre>';
     const en = await (await h.request("/?lang=en")).text();
+    expect(en).toContain("click Done");
     expect(en).toContain("Open Anyway");
-    expect(en).toContain("is damaged");
-    expect(en).toContain(command);
     const ar = await (await h.request("/?lang=ar")).text();
-    expect(ar).toContain("«تالف»");
-    expect(ar).toContain(command);
+    expect(ar).toContain("«الفتح على أي حال»");
+    // v0.1.72 and later no longer open with "is damaged", so nobody needs the Terminal command.
+    for (const html of [en, ar]) expect(html).not.toContain("com.apple.quarantine");
   });
 
   it("redirects /download?platform=... to canonical GitHub release assets", async () => {
