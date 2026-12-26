@@ -37,6 +37,16 @@ describe("website & portal pages", () => {
     for (const html of [en, ar]) expect(html).not.toContain("com.apple.quarantine");
   });
 
+  it("tells people who update about old versions and the macOS key question, in English and Arabic", async () => {
+    const h = await createHarness();
+    const en = await (await h.request("/?lang=en")).text();
+    expect(en).toContain("Versions 0.1.68 and older can no longer use Tamma AI");
+    expect(en).toContain("Choose Always Allow.");
+    const ar = await (await h.request("/?lang=ar")).text();
+    expect(ar).toContain("0.1.68");
+    expect(ar).toContain("«السماح دائمًا»");
+  });
+
   it("redirects /download?platform=... to canonical GitHub release assets", async () => {
     const h = await createHarness();
     const cases: [string, string][] = [
