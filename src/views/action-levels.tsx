@@ -135,7 +135,7 @@ export function ActionLevelsSection(props: { csrf: string; doc: ActionLevelsDoc;
         <dd>
           {doc.tutorial
             ? `Finished ${fmtDateTime(doc.tutorial.completed_at)} (version ${doc.tutorial.version}, starting level ${doc.tutorial.chosen_level}).`
-            : "Not finished yet. Until you finish it in Tamma Desktop, Tamma asks before every action."}
+            : "Not finished yet. Until you finish it in Tamma Desktop, Tamma asks before every action it controls."}
         </dd>
         <dt>Your changes</dt>
         <dd>
