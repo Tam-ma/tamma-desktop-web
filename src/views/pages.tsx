@@ -61,6 +61,7 @@ export function HomePage(props: PageProps & { downloadBase: string; deleted?: bo
           </a>
         </div>
         <p class="muted-text">{tr("home.unsigned")}</p>
+        <p class="muted-text">{tr("home.updating")}</p>
       </section>
 
       <section aria-labelledby="features-heading">
