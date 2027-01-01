@@ -73,7 +73,7 @@ export function HomePage(props: PageProps & { downloadBase: string; deleted?: bo
           width="1920"
           height="1080"
           poster={`/video/poster-${props.locale}.jpg`}
-          src={`/video/tamma-desktop-${props.locale}.mp4?v=2`}
+          src={`/video/tamma-desktop-${props.locale}.mp4?v=3`}
           aria-labelledby="film-heading"
           aria-describedby="film-note"
         ></video>
