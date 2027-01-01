@@ -12,7 +12,9 @@
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",
-    "not_found_handling": "none"
+    "not_found_handling": "none",
+    // Videos need byte ranges (Safari): see src/routes/video.ts.
+    "run_worker_first": ["/video/*.mp4"]
   },
   "d1_databases": [
     {
