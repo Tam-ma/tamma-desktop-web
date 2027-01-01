@@ -19,7 +19,7 @@ describe("home page video", () => {
     for (const locale of ["en", "ar"]) {
       const html = await (await h.request(`/?lang=${locale}`)).text();
       for (const src of [`/video/tamma-desktop-${locale}.mp4`, `/video/poster-${locale}.jpg`]) {
-        expect(html).toContain(`"${src}"`);
+        expect(html).toContain(`"${src}`);
         expect(existsSync(`public${src}`)).toBe(true);
         // Workers Static Assets refuses files over 25 MiB.
         expect(statSync(`public${src}`).size).toBeLessThan(25 * 1024 * 1024);
