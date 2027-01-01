@@ -99,6 +99,11 @@ section { margin-block: 32px; }
 .kicker { color: var(--accent); font-weight: 600; letter-spacing: 0.02em; margin: 0 0 8px; }
 .lead { color: var(--ink-2); font-size: 1.125rem; margin: 0 0 24px; }
 .downloads { display: flex; flex-wrap: wrap; gap: 10px; }
+.film video {
+  display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; background: #1c1b19;
+  border: 1px solid var(--line); border-radius: var(--radius);
+}
+.film p { margin: 10px 0 0; font-size: 0.95rem; }
 
 .grid { display: grid; gap: 16px; }
 .grid.two { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }

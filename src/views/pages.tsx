@@ -64,6 +64,22 @@ export function HomePage(props: PageProps & { downloadBase: string; deleted?: bo
         <p class="muted-text">{tr("home.updating")}</p>
       </section>
 
+      <section class="film" aria-labelledby="film-heading">
+        <h2 id="film-heading">{tr("home.video.title")}</h2>
+        <video
+          controls
+          playsinline
+          preload="none"
+          width="1920"
+          height="1080"
+          poster={`/video/poster-${props.locale}.jpg`}
+          src={`/video/tamma-desktop-${props.locale}.mp4`}
+          aria-labelledby="film-heading"
+          aria-describedby="film-note"
+        ></video>
+        <p class="muted-text" id="film-note">{tr("home.video.note")}</p>
+      </section>
+
       <section aria-labelledby="features-heading">
         <h2 id="features-heading">{tr("home.features.title")}</h2>
         <p class="muted-text">{tr("home.features.lead")}</p>

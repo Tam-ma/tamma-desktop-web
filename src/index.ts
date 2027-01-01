@@ -15,6 +15,7 @@ import { oidcEventRoutes } from "./routes/oidc-events";
 import { oidcDesktopRoutes } from "./routes/oidc-desktop";
 import { pageRoutes } from "./routes/pages";
 import { testSeatAdminRoutes, testSeatDeviceRoutes } from "./routes/test-seats";
+import { videoRoutes } from "./routes/video";
 import { pickLocale } from "./views/i18n";
 import { ErrorPage } from "./views/pages";
 import { pageProps, renderPage } from "./views/render";
@@ -91,6 +92,7 @@ export function createApp(overrides: Partial<Deps> = {}) {
   app.route("/api/v1/admin/test-seats", testSeatAdminRoutes);
   app.route("/api/v1/admin", adminApiRoutes);
   app.route("/api/v1/test-seats", testSeatDeviceRoutes);
+  app.route("/video", videoRoutes);
   app.route("/", adminPageRoutes);
   app.route("/", actionLevelPageRoutes);
   app.route("/", pageRoutes);
